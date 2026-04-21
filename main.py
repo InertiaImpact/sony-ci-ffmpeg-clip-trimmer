@@ -1,0 +1,1864 @@
+import json
+import math
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from fractions import Fraction
+from pathlib import Path
+
+from PySide6.QtCore import QThread, Signal, Qt, QTimer, QUrl
+from PySide6.QtGui import QAction, QColor, QDragEnterEvent, QDropEvent, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PySide6.QtMultimediaWidgets import QVideoWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QProgressBar,
+    QSizePolicy,
+    QSlider,
+    QStyle,
+    QVBoxLayout,
+    QWidget,
+)
+
+
+VIDEO_EXTENSIONS = {
+    ".mp4",
+    ".mov",
+    ".mxf",
+    ".mkv",
+    ".avi",
+    ".mpg",
+    ".mpeg",
+    ".mts",
+    ".m2ts",
+    ".wmv",
+    ".webm",
+}
+
+
+def subprocess_hidden_kwargs() -> dict:
+    if hasattr(subprocess, "CREATE_NO_WINDOW"):
+        return {"creationflags": subprocess.CREATE_NO_WINDOW}
+    return {}
+
+
+def _runtime_dirs() -> list[Path]:
+    dirs: list[Path] = []
+
+    if getattr(sys, "frozen", False):
+        dirs.append(Path(sys.executable).resolve().parent)
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            dirs.append(Path(meipass).resolve())
+
+    dirs.append(Path(__file__).resolve().parent)
+    return dirs
+
+
+def find_tool_binary(tool_name: str) -> str:
+    exe_name = f"{tool_name}.exe"
+    candidates: list[Path] = []
+
+    for base in _runtime_dirs():
+        candidates.extend(
+            [
+                base / "ffmpeg" / exe_name,
+                base / exe_name,
+                base / "bin" / exe_name,
+            ]
+        )
+
+    for candidate in candidates:
+        if candidate.exists() and candidate.is_file():
+            return str(candidate)
+
+    return tool_name
+
+
+@dataclass
+class Timecode:
+    hours: int
+    minutes: int
+    seconds: int
+    frames: int
+
+
+def parse_timecode_text(value: str) -> Timecode:
+    parts = value.strip().split(":")
+    if len(parts) != 4:
+        raise ValueError("Timecode must be HH:MM:SS:FF.")
+
+    try:
+        hh, mm, ss, ff = (int(part) for part in parts)
+    except ValueError as exc:
+        raise ValueError("Timecode must contain only numbers (HH:MM:SS:FF).") from exc
+
+    if hh < 0 or hh > 99:
+        raise ValueError("Hours must be between 00 and 99.")
+    if mm < 0 or mm > 59:
+        raise ValueError("Minutes must be between 00 and 59.")
+    if ss < 0 or ss > 59:
+        raise ValueError("Seconds must be between 00 and 59.")
+    if ff < 0:
+        raise ValueError("Frames must be 00 or higher.")
+
+    return Timecode(hh, mm, ss, ff)
+
+
+class TrimWorker(QThread):
+    done = Signal(str)
+    failed = Signal(str)
+    log = Signal(str)
+
+    def __init__(
+        self,
+        ffmpeg_path: str,
+        input_path: str,
+        output_path: str,
+        start_seconds: float,
+        end_seconds_inclusive: float,
+        fps: float,
+        overwrite_existing_file: bool,
+    ):
+        super().__init__()
+        self.ffmpeg_path = ffmpeg_path
+        self.input_path = input_path
+        self.output_path = output_path
+        self.start_seconds = start_seconds
+        self.end_seconds_inclusive = end_seconds_inclusive
+        self.fps = fps
+        self.overwrite_existing_file = overwrite_existing_file
+
+    def run(self):
+        try:
+            if self.fps <= 0:
+                raise ValueError("FPS must be greater than 0.")
+
+            frame_duration = 1.0 / self.fps
+            # User provides inclusive end frame, so add one frame to build an exclusive ffmpeg cut endpoint.
+            end_exclusive = self.end_seconds_inclusive + frame_duration
+
+            if end_exclusive <= self.start_seconds:
+                raise ValueError("End time must be after start time.")
+
+            target_path = self.output_path
+            temp_path = None
+            replacing_input = os.path.abspath(self.input_path) == os.path.abspath(self.output_path)
+
+            if replacing_input:
+                base_name = os.path.basename(self.input_path)
+                fd, temp_path = tempfile.mkstemp(prefix="trim_", suffix="_" + base_name)
+                os.close(fd)
+                target_path = temp_path
+
+            ffmpeg_cmd = [
+                self.ffmpeg_path,
+                "-y" if self.overwrite_existing_file or replacing_input else "-n",
+                "-i",
+                self.input_path,
+                "-ss",
+                f"{self.start_seconds:.6f}",
+                "-to",
+                f"{end_exclusive:.6f}",
+                "-map",
+                "0",
+                "-c",
+                "copy",
+                target_path,
+            ]
+
+            self.log.emit("Executing:\n" + " ".join(shlex.quote(part) for part in ffmpeg_cmd))
+
+            result = subprocess.run(
+                ffmpeg_cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                **subprocess_hidden_kwargs(),
+            )
+
+            if result.returncode != 0:
+                err_text = result.stderr.strip() or "ffmpeg returned an unknown error."
+                raise RuntimeError(err_text)
+
+            if replacing_input:
+                backup_path = self.input_path + ".bak"
+                if os.path.exists(backup_path):
+                    os.remove(backup_path)
+                os.replace(self.input_path, backup_path)
+                os.replace(temp_path, self.input_path)
+                os.remove(backup_path)
+
+            self.done.emit(self.output_path)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class MetadataWorker(QThread):
+    done = Signal(str, object, object, object, str)
+
+    def __init__(self, ffprobe_path: str, input_path: str):
+        super().__init__()
+        self.ffprobe_path = ffprobe_path
+        self.input_path = input_path
+
+    def run(self):
+        try:
+            fps = read_clip_fps(self.ffprobe_path, self.input_path)
+            duration_seconds = read_clip_duration_seconds(self.ffprobe_path, self.input_path)
+            aspect_ratio = read_clip_aspect_ratio(self.ffprobe_path, self.input_path)
+            self.done.emit(self.input_path, fps, duration_seconds, aspect_ratio, "")
+        except Exception as exc:
+            self.done.emit(self.input_path, None, None, None, str(exc))
+
+
+class PreviewWorker(QThread):
+    done = Signal(int, bytes, bytes, str)
+
+    def __init__(self, request_id: int, ffmpeg_path: str, input_path: str, start_seconds: float, end_seconds: float):
+        super().__init__()
+        self.request_id = request_id
+        self.ffmpeg_path = ffmpeg_path
+        self.input_path = input_path
+        self.start_seconds = start_seconds
+        self.end_seconds = end_seconds
+
+    def _grab_frame_png(self, seconds: float) -> bytes:
+        cmd = [
+            self.ffmpeg_path,
+            "-v",
+            "error",
+            "-ss",
+            f"{seconds:.6f}",
+            "-i",
+            self.input_path,
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=320:-2",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "-",
+        ]
+        result = subprocess.run(cmd, capture_output=True, check=False, **subprocess_hidden_kwargs())
+        if result.returncode != 0:
+            return b""
+        return result.stdout or b""
+
+    def run(self):
+        try:
+            start_png = self._grab_frame_png(self.start_seconds)
+            end_png = self._grab_frame_png(self.end_seconds)
+            self.done.emit(self.request_id, start_png, end_png, "")
+        except Exception as exc:
+            self.done.emit(self.request_id, b"", b"", str(exc))
+
+
+def read_clip_fps(ffprobe_path: str, input_path: str) -> float | None:
+    cmd = [
+        ffprobe_path,
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=r_frame_rate,avg_frame_rate",
+        "-of",
+        "json",
+        input_path,
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=False, **subprocess_hidden_kwargs())
+    if result.returncode != 0:
+        return None
+
+    try:
+        payload = json.loads(result.stdout)
+        streams = payload.get("streams", [])
+        if not streams:
+            return None
+
+        stream = streams[0]
+        for key in ("avg_frame_rate", "r_frame_rate"):
+            raw = stream.get(key)
+            if not raw or raw in ("0/0", "0"):
+                continue
+            value = float(Fraction(raw))
+            if value > 0:
+                return value
+    except Exception:
+        return None
+
+    return None
+
+
+def read_clip_duration_seconds(ffprobe_path: str, input_path: str) -> float | None:
+    cmd = [
+        ffprobe_path,
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "json",
+        input_path,
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=False, **subprocess_hidden_kwargs())
+    if result.returncode != 0:
+        return None
+
+    try:
+        payload = json.loads(result.stdout)
+        duration_raw = payload.get("format", {}).get("duration")
+        if duration_raw is None:
+            return None
+        duration_value = float(duration_raw)
+        if duration_value > 0:
+            return duration_value
+    except Exception:
+        return None
+
+    return None
+
+
+def _parse_ratio_text(value: str) -> tuple[int, int] | None:
+    if not value:
+        return None
+    separator = ":" if ":" in value else "/"
+    if separator not in value:
+        return None
+    parts = value.split(separator)
+    if len(parts) != 2:
+        return None
+    try:
+        num = int(parts[0])
+        den = int(parts[1])
+    except ValueError:
+        return None
+    if num <= 0 or den <= 0:
+        return None
+    return num, den
+
+
+def read_clip_aspect_ratio(ffprobe_path: str, input_path: str) -> float | None:
+    cmd = [
+        ffprobe_path,
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height,sample_aspect_ratio,display_aspect_ratio",
+        "-of",
+        "json",
+        input_path,
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=False, **subprocess_hidden_kwargs())
+    if result.returncode != 0:
+        return None
+
+    try:
+        payload = json.loads(result.stdout)
+        streams = payload.get("streams", [])
+        if not streams:
+            return None
+        stream = streams[0]
+
+        display_aspect = _parse_ratio_text(str(stream.get("display_aspect_ratio", "")))
+        if display_aspect is not None:
+            width_ratio = display_aspect[0] / display_aspect[1]
+            if width_ratio > 0:
+                return width_ratio
+
+        width = int(stream.get("width", 0) or 0)
+        height = int(stream.get("height", 0) or 0)
+        if width <= 0 or height <= 0:
+            return None
+
+        sample_aspect = _parse_ratio_text(str(stream.get("sample_aspect_ratio", "")))
+        pixel_ratio = (sample_aspect[0] / sample_aspect[1]) if sample_aspect is not None else 1.0
+        aspect = (width * pixel_ratio) / height
+        if aspect > 0:
+            return aspect
+    except Exception:
+        return None
+
+    return None
+
+
+def timecode_to_seconds(tc: Timecode, fps: float) -> float:
+    if fps <= 0:
+        raise ValueError("FPS must be greater than 0.")
+    return (tc.hours * 3600) + (tc.minutes * 60) + tc.seconds + (tc.frames / fps)
+
+
+def frames_to_timecode_text(total_frames: int, fps: float) -> str:
+    if fps <= 0:
+        return "00:00:00:00"
+
+    if total_frames < 0:
+        total_frames = 0
+
+    whole_seconds = int(total_frames // int(round(fps))) if int(round(fps)) > 0 else 0
+    frames = int(total_frames - (whole_seconds * int(round(fps)))) if int(round(fps)) > 0 else 0
+
+    hours = whole_seconds // 3600
+    minutes = (whole_seconds % 3600) // 60
+    seconds = whole_seconds % 60
+
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}:{frames:02d}"
+
+
+def duration_to_inclusive_end_timecode(duration_seconds: float, fps: float) -> str:
+    if duration_seconds <= 0 or fps <= 0:
+        return "00:00:00:00"
+
+    total_frames = math.floor(duration_seconds * fps + 1e-6)
+    inclusive_end_frame = max(0, total_frames - 1)
+    return frames_to_timecode_text(inclusive_end_frame, fps)
+
+
+def duration_to_display(duration_seconds: float) -> str:
+    seconds_floor = int(max(0, duration_seconds))
+    hours = seconds_floor // 3600
+    minutes = (seconds_floor % 3600) // 60
+    seconds = seconds_floor % 60
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+def safe_duration_to_display(duration_seconds: float | None) -> str:
+    if duration_seconds is None:
+        return "--:--:--"
+    return duration_to_display(duration_seconds)
+
+
+def safe_duration_to_timecode_display(duration_seconds: float | None, fps: float | None) -> str:
+    if duration_seconds is None or fps is None or fps <= 0:
+        return "--:--:--:--"
+    total_frames = max(0, int(round(duration_seconds * fps)))
+    return frames_to_timecode_text(total_frames, fps)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("FFmpeg Clip Trimmer")
+        self.setAcceptDrops(True)
+        self.resize(1020, 560)
+
+        self.clip_path = ""
+        self.clip_fps: float | None = None
+        self.clip_duration_seconds: float | None = None
+        self.ffmpeg_path = find_tool_binary("ffmpeg")
+        self.ffprobe_path = find_tool_binary("ffprobe")
+        self.log_lines: list[str] = []
+        self.metadata_worker = None
+        self.preview_worker = None
+        self.preview_pending = False
+        self.preview_request_id = 0
+        self.selection_video_was_visible = True
+        self.preview_timer = QTimer(self)
+        self.preview_timer.setSingleShot(True)
+        self.preview_timer.setInterval(80)
+        self.preview_timer.timeout.connect(self._request_preview_now)
+        self.selection_stop_ms = -1
+        self.selection_stop_timer = QTimer(self)
+        self.selection_stop_timer.setInterval(75)
+        self.selection_stop_timer.timeout.connect(self._on_selection_playback_tick)
+        self.syncing_slider_timecode = False
+        self.start_preview_source = QPixmap()
+        self.end_preview_source = QPixmap()
+        self.preview_aspect_ratio = 16 / 9
+        self.overwrite_confirm_armed = False
+        self.post_save_seconds_remaining = 0
+        self.post_save_countdown_timer = QTimer(self)
+        self.post_save_countdown_timer.setInterval(1000)
+        self.post_save_countdown_timer.timeout.connect(self._on_post_save_countdown_tick)
+        self.worker = None
+
+        self._build_menu()
+        self._apply_styles()
+
+        root = QWidget()
+        root.setObjectName("root")
+        layout = QVBoxLayout(root)
+        layout.setContentsMargins(28, 28, 28, 20)
+        layout.setSpacing(14)
+
+        self.drop_select_button = QPushButton("Drop Media here or Click to select")
+        self.drop_select_button.setObjectName("dropZone")
+        self.drop_select_button.clicked.connect(self.select_clip)
+        self.drop_select_button.setMinimumHeight(86)
+
+        self.clip_path_label = QLabel("No clip selected")
+        self.clip_path_label.setObjectName("clipPath")
+
+        clip_row = QWidget()
+        clip_row_layout = QHBoxLayout(clip_row)
+        clip_row_layout.setContentsMargins(0, 0, 0, 0)
+        clip_row_layout.setSpacing(10)
+
+        clip_row_layout.addWidget(self.clip_path_label, 1)
+
+        self.clear_file_button = QPushButton("Clear File")
+        self.clear_file_button.setObjectName("auxBtn")
+        self.clear_file_button.clicked.connect(self.clear_file)
+        clip_row_layout.addWidget(self.clear_file_button)
+
+        self.clip_time_label = QLabel("Clip Time: --:--:--")
+        self.clip_time_label.setObjectName("clipTime")
+
+        preview_row = QWidget()
+        preview_row.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        preview_row_layout = QHBoxLayout(preview_row)
+        preview_row_layout.setContentsMargins(0, 0, 0, 0)
+        preview_row_layout.setSpacing(12)
+
+        self.start_preview_box = QWidget()
+        self.start_preview_box.setObjectName("previewBox")
+        self.start_preview_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        start_preview_layout = QVBoxLayout(self.start_preview_box)
+        start_preview_layout.setContentsMargins(8, 8, 8, 8)
+        start_preview_layout.setSpacing(6)
+        start_preview_title = QLabel("Start Frame")
+        start_preview_title.setObjectName("previewLabel")
+        self.start_preview = QLabel("No Preview")
+        self.start_preview.setObjectName("previewImage")
+        self.start_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # Ignore pixmap size hints so frequent preview updates cannot ratchet layout size.
+        self.start_preview.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self.start_preview.setMinimumSize(240, 135)
+        start_preview_layout.addWidget(start_preview_title)
+        start_preview_layout.addWidget(self.start_preview, 1)
+
+        self.end_preview_box = QWidget()
+        self.end_preview_box.setObjectName("previewBox")
+        self.end_preview_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        end_preview_layout = QVBoxLayout(self.end_preview_box)
+        end_preview_layout.setContentsMargins(8, 8, 8, 8)
+        end_preview_layout.setSpacing(6)
+        end_preview_title = QLabel("End Frame")
+        end_preview_title.setObjectName("previewLabel")
+        self.end_preview = QLabel("No Preview")
+        self.end_preview.setObjectName("previewImage")
+        self.end_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # Ignore pixmap size hints so frequent preview updates cannot ratchet layout size.
+        self.end_preview.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self.end_preview.setMinimumSize(240, 135)
+        end_preview_layout.addWidget(end_preview_title)
+        end_preview_layout.addWidget(self.end_preview, 1)
+
+        self.selection_preview_box = QWidget()
+        self.selection_preview_box.setObjectName("previewBox")
+        self.selection_preview_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        selection_preview_layout = QVBoxLayout(self.selection_preview_box)
+        selection_preview_layout.setContentsMargins(8, 8, 8, 8)
+        selection_preview_layout.setSpacing(6)
+        selection_preview_title = QLabel("Selection Preview (Audio)")
+        selection_preview_title.setObjectName("previewLabel")
+
+        selection_header = QWidget()
+        selection_header_layout = QHBoxLayout(selection_header)
+        selection_header_layout.setContentsMargins(0, 0, 0, 0)
+        selection_header_layout.setSpacing(8)
+
+        self.volume_slider = QSlider(Qt.Orientation.Horizontal)
+        self.volume_slider.setObjectName("pointSlider")
+        self.volume_slider.setRange(0, 100)
+        self.volume_slider.setValue(85)
+        self.volume_slider.valueChanged.connect(self._on_volume_changed)
+
+        self.mute_button = QPushButton("")
+        self.mute_button.setObjectName("iconBtn")
+        self.mute_button.setToolTip("Mute")
+        self.mute_button.clicked.connect(self.toggle_mute)
+
+        self.fullscreen_button = QPushButton("Fullscreen")
+        self.fullscreen_button.setObjectName("iconBtn")
+        self.fullscreen_button.setText("")
+        self.fullscreen_button.setToolTip("Fullscreen")
+        self.fullscreen_button.clicked.connect(self.toggle_selection_fullscreen)
+
+        selection_header_layout.addWidget(selection_preview_title)
+        selection_header_layout.addStretch(1)
+        selection_header_layout.addWidget(self.mute_button)
+        selection_header_layout.addWidget(self.volume_slider)
+
+        self.selection_video = QVideoWidget()
+        self.selection_video.setObjectName("previewVideo")
+        self.selection_video.setMinimumSize(240, 135)
+        self.selection_video.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+        selection_controls = QWidget()
+        selection_controls_layout = QHBoxLayout(selection_controls)
+        selection_controls_layout.setContentsMargins(0, 0, 0, 0)
+        selection_controls_layout.setSpacing(8)
+        self.jump_start_button = QPushButton("")
+        self.jump_start_button.setObjectName("iconBtn")
+        self.jump_start_button.setToolTip("Go to start")
+        self.jump_start_button.clicked.connect(self.jump_to_selection_start)
+        self.play_pause_button = QPushButton("")
+        self.play_pause_button.setObjectName("iconBtn")
+        self.play_pause_button.setToolTip("Play")
+        self.play_pause_button.clicked.connect(self.toggle_play_pause)
+        self.jump_end_button = QPushButton("")
+        self.jump_end_button.setObjectName("iconBtn")
+        self.jump_end_button.setToolTip("Go to end")
+        self.jump_end_button.clicked.connect(self.jump_to_selection_end)
+        for button in (self.jump_start_button, self.play_pause_button, self.jump_end_button):
+            button.setFixedSize(34, 34)
+            button.setIconSize(button.size() * 0.55)
+        selection_controls_layout.addWidget(self.jump_start_button)
+        selection_controls_layout.addWidget(self.play_pause_button)
+        selection_controls_layout.addWidget(self.jump_end_button)
+        selection_controls_layout.addStretch(1)
+        selection_controls_layout.addWidget(self.fullscreen_button)
+
+        selection_preview_layout.addWidget(selection_header)
+        selection_preview_layout.addWidget(self.selection_video, 1)
+        selection_preview_layout.addWidget(selection_controls)
+
+        preview_row_layout.addWidget(self.start_preview_box, 1)
+        preview_row_layout.addWidget(self.selection_preview_box, 1)
+        preview_row_layout.addWidget(self.end_preview_box, 1)
+
+        loading_row = QWidget()
+        loading_layout = QHBoxLayout(loading_row)
+        loading_layout.setContentsMargins(0, 0, 0, 0)
+        loading_layout.setSpacing(10)
+
+        self.loading_label = QLabel("Analyzing media...")
+        self.loading_label.setObjectName("loadingText")
+
+        self.loading_bar = QProgressBar()
+        self.loading_bar.setObjectName("loadingBar")
+        self.loading_bar.setRange(0, 0)
+        self.loading_bar.setTextVisible(False)
+        self.loading_bar.setFixedHeight(10)
+
+        loading_layout.addWidget(self.loading_label)
+        loading_layout.addWidget(self.loading_bar, 1)
+
+        time_panel = QWidget()
+        time_panel.setObjectName("timePanel")
+        tc_layout = QGridLayout(time_panel)
+        tc_layout.setContentsMargins(12, 10, 12, 10)
+        tc_layout.setHorizontalSpacing(16)
+        tc_layout.setVerticalSpacing(10)
+
+        start_label = QLabel("Start")
+        end_label = QLabel("End")
+        start_label.setObjectName("timeLabel")
+        end_label.setObjectName("timeLabel")
+
+        self.start_tc_edit = QLineEdit("00:00:00:00")
+        self.end_tc_edit = QLineEdit("00:00:00:00")
+        self.start_tc_edit.setInputMask("99:99:99:99;_")
+        self.end_tc_edit.setInputMask("99:99:99:99;_")
+        self.start_tc_edit.setObjectName("timeInput")
+        self.end_tc_edit.setObjectName("timeInput")
+
+        self.start_frame_minus_button = QPushButton("-")
+        self.start_frame_plus_button = QPushButton("+")
+        self.end_frame_minus_button = QPushButton("-")
+        self.end_frame_plus_button = QPushButton("+")
+        for button in (
+            self.start_frame_minus_button,
+            self.start_frame_plus_button,
+            self.end_frame_minus_button,
+            self.end_frame_plus_button,
+        ):
+            button.setObjectName("frameNudgeBtn")
+            button.setFixedSize(30, 30)
+
+        self.start_frame_minus_button.clicked.connect(lambda: self._nudge_start_frame(-1))
+        self.start_frame_plus_button.clicked.connect(lambda: self._nudge_start_frame(1))
+        self.end_frame_minus_button.clicked.connect(lambda: self._nudge_end_frame(-1))
+        self.end_frame_plus_button.clicked.connect(lambda: self._nudge_end_frame(1))
+
+        start_nudge = QWidget()
+        start_nudge_layout = QHBoxLayout(start_nudge)
+        start_nudge_layout.setContentsMargins(0, 0, 0, 0)
+        start_nudge_layout.setSpacing(6)
+        start_nudge_layout.addWidget(self.start_frame_minus_button)
+        start_nudge_layout.addWidget(self.start_frame_plus_button)
+
+        end_nudge = QWidget()
+        end_nudge_layout = QHBoxLayout(end_nudge)
+        end_nudge_layout.setContentsMargins(0, 0, 0, 0)
+        end_nudge_layout.setSpacing(6)
+        end_nudge_layout.addWidget(self.end_frame_minus_button)
+        end_nudge_layout.addWidget(self.end_frame_plus_button)
+
+        tc_layout.addWidget(start_label, 0, 0)
+        tc_layout.addWidget(self.start_tc_edit, 0, 1)
+        tc_layout.addWidget(start_nudge, 0, 2)
+        tc_layout.addWidget(end_label, 0, 3)
+        tc_layout.addWidget(self.end_tc_edit, 0, 4)
+        tc_layout.addWidget(end_nudge, 0, 5)
+
+        self.reset_time_button = QPushButton("Reset Time")
+        self.reset_time_button.setObjectName("auxBtn")
+        self.reset_time_button.clicked.connect(self.reset_time_fields)
+        tc_layout.addWidget(self.reset_time_button, 0, 6)
+
+        time_format_hint = QLabel("Timecode format: HH:MM:SS:FF")
+        time_format_hint.setObjectName("hintText")
+        tc_layout.addWidget(time_format_hint, 1, 0, 1, 7)
+
+        in_slider_label = QLabel("In")
+        out_slider_label = QLabel("Out")
+        in_slider_label.setObjectName("timeLabel")
+        out_slider_label.setObjectName("timeLabel")
+
+        self.start_slider = QSlider(Qt.Orientation.Horizontal)
+        self.end_slider = QSlider(Qt.Orientation.Horizontal)
+        self.start_slider.setObjectName("pointSlider")
+        self.end_slider.setObjectName("pointSlider")
+        self.start_slider.setRange(0, 0)
+        self.end_slider.setRange(0, 0)
+        self.start_slider.setEnabled(False)
+        self.end_slider.setEnabled(False)
+
+        self.start_slider.valueChanged.connect(self._on_start_slider_changed)
+        self.end_slider.valueChanged.connect(self._on_end_slider_changed)
+        self.start_tc_edit.editingFinished.connect(self._sync_sliders_from_timecodes)
+        self.end_tc_edit.editingFinished.connect(self._sync_sliders_from_timecodes)
+
+        tc_layout.addWidget(in_slider_label, 2, 0)
+        tc_layout.addWidget(self.start_slider, 2, 1, 1, 6)
+        tc_layout.addWidget(out_slider_label, 3, 0)
+        tc_layout.addWidget(self.end_slider, 3, 1, 1, 6)
+
+        actions = QWidget()
+        actions_layout = QHBoxLayout(actions)
+        actions_layout.setContentsMargins(0, 0, 0, 0)
+        actions_layout.setSpacing(18)
+
+        duration_summary = QWidget()
+        duration_summary_layout = QVBoxLayout(duration_summary)
+        duration_summary_layout.setContentsMargins(0, 0, 0, 0)
+        duration_summary_layout.setSpacing(4)
+        self.original_duration_label = QLabel("Original Clip Time: --:--:--")
+        self.original_duration_label.setObjectName("durationSummary")
+        self.trimmed_duration_label = QLabel("Trimmed Clip Time: --:--:--")
+        self.trimmed_duration_label.setObjectName("durationSummary")
+        duration_summary_layout.addWidget(self.original_duration_label)
+        duration_summary_layout.addWidget(self.trimmed_duration_label)
+
+        self.overwrite_button = QPushButton("Overwrite (Save)")
+        self.overwrite_button.clicked.connect(self.overwrite_save)
+        self.overwrite_button.setObjectName("overwriteBtn")
+        self.overwrite_button.setMinimumSize(180, 92)
+
+        self.save_as_button = QPushButton("Save New\n(Save As)")
+        self.save_as_button.clicked.connect(self.save_as)
+        self.save_as_button.setObjectName("saveAsBtn")
+        self.save_as_button.setMinimumSize(180, 92)
+
+        actions_layout.addWidget(duration_summary)
+        actions_layout.addStretch(1)
+        actions_layout.addWidget(self.overwrite_button)
+        actions_layout.addWidget(self.save_as_button)
+
+        self.status_label = QLabel("Ready")
+        self.status_label.setObjectName("statusText")
+
+        self.selection_audio = QAudioOutput(self)
+        self.selection_audio.setVolume(0.85)
+        self.selection_player = QMediaPlayer(self)
+        self.selection_player.setAudioOutput(self.selection_audio)
+        self.selection_player.setVideoOutput(self.selection_video)
+        self.selection_player.playbackStateChanged.connect(self._on_selection_playback_state_changed)
+        self.selection_video.fullScreenChanged.connect(lambda _is_fullscreen: self._refresh_fullscreen_button_icon())
+        for button in (self.mute_button, self.fullscreen_button):
+            button.setFixedSize(34, 34)
+            button.setIconSize(button.size() * 0.55)
+        self._refresh_transport_icons()
+        self._refresh_mute_button_icon()
+        self._refresh_fullscreen_button_icon()
+
+        self.success_overlay = QWidget(root)
+        self.success_overlay.setObjectName("successOverlay")
+        self.success_overlay.mousePressEvent = self._on_success_overlay_clicked
+        success_overlay_layout = QVBoxLayout(self.success_overlay)
+        success_overlay_layout.setContentsMargins(0, 0, 0, 0)
+        success_overlay_layout.setSpacing(8)
+        success_overlay_layout.addStretch(1)
+
+        self.success_overlay_label = QLabel("\u2713")
+        self.success_overlay_label.setObjectName("successOverlayLabel")
+        self.success_overlay_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        success_overlay_layout.addWidget(self.success_overlay_label)
+
+        self.success_overlay_subtext = QLabel("")
+        self.success_overlay_subtext.setObjectName("successOverlaySubtext")
+        self.success_overlay_subtext.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        success_overlay_layout.addWidget(self.success_overlay_subtext)
+        success_overlay_layout.addStretch(1)
+
+        layout.addWidget(self.drop_select_button)
+        layout.addWidget(clip_row)
+        layout.addWidget(self.clip_time_label)
+        layout.addWidget(preview_row, 2)
+        layout.addWidget(loading_row)
+        layout.addWidget(time_panel)
+        layout.addStretch(0)
+        layout.addWidget(actions)
+        layout.addWidget(self.status_label)
+
+        loading_row.hide()
+        self.loading_row = loading_row
+
+        self.setCentralWidget(root)
+        self.success_overlay.hide()
+        self._position_success_overlay()
+        self._update_duration_labels()
+
+    def append_log(self, text: str):
+        self.log_lines.append(text)
+        if len(self.log_lines) > 500:
+            self.log_lines = self.log_lines[-500:]
+        single_line = text.replace("\n", " ")
+        if len(single_line) > 120:
+            single_line = single_line[:117] + "..."
+        self.status_label.setText(single_line)
+
+    def _apply_styles(self):
+        self.setStyleSheet(
+            """
+            QMainWindow, QWidget#root {
+                background-color: #050607;
+            }
+            QLabel {
+                color: #d5dde3;
+                font-size: 13px;
+            }
+            QPushButton {
+                background-color: #131a21;
+                color: #d9ecfa;
+                border: 1px solid #5b86a7;
+                padding: 7px 12px;
+                font-size: 13px;
+            }
+            QPushButton:hover {
+                border: 1px solid #7DAED3;
+                color: #eef8ff;
+            }
+            QMenuBar {
+                background-color: #111418;
+                color: #c6d2dc;
+                border-bottom: 1px solid #1f2b35;
+            }
+            QMenuBar::item:selected {
+                background: #142C3F;
+                color: #e7f2fa;
+            }
+            QMenu {
+                background-color: #12161b;
+                color: #d4dfe8;
+                border: 1px solid #24323e;
+            }
+            QMenu::item:selected {
+                background-color: #142C3F;
+            }
+            QPushButton#dropZone {
+                background-color: #142C3F;
+                color: #e8f3fb;
+                border: 2px solid #7DAED3;
+                font-size: 18px;
+                font-weight: 700;
+                padding: 12px;
+            }
+            QPushButton#dropZone:hover {
+                background-color: #1a3b55;
+            }
+            QLabel#clipPath {
+                color: #a9b5bf;
+                font-size: 12px;
+            }
+            QLabel#clipTime {
+                color: #7DAED3;
+                font-size: 14px;
+                font-weight: 600;
+            }
+            QWidget#previewBox {
+                background-color: #0b0f13;
+                border: 1px solid #284056;
+            }
+            QLabel#previewLabel {
+                color: #c8d9e7;
+                font-size: 12px;
+                font-weight: 600;
+            }
+            QLabel#previewImage {
+                background-color: #0e141a;
+                border: 1px solid #2d4255;
+                color: #8095a8;
+                font-size: 12px;
+            }
+            QVideoWidget#previewVideo {
+                background-color: #0e141a;
+                border: 1px solid #2d4255;
+            }
+            QLabel#loadingText {
+                color: #bfcbd5;
+                font-size: 12px;
+            }
+            QProgressBar#loadingBar {
+                border: 1px solid #2e3d4a;
+                background-color: #0e1216;
+            }
+            QProgressBar#loadingBar::chunk {
+                background-color: #7DAED3;
+            }
+            QWidget#timePanel {
+                background-color: #0b0f13;
+                border: 1px solid #243342;
+            }
+            QLabel#timeLabel {
+                color: #dce7f0;
+                font-size: 14px;
+                font-weight: 600;
+            }
+            QLineEdit#timeInput {
+                background-color: #101419;
+                color: #f1f7fb;
+                border: 1px solid #2f3f4d;
+                padding: 8px 10px;
+                min-height: 24px;
+                font-size: 16px;
+            }
+            QSlider#pointSlider::groove:horizontal {
+                border: 1px solid #2f3f4d;
+                height: 6px;
+                background: #121920;
+            }
+            QSlider#pointSlider::sub-page:horizontal {
+                background: #1f3547;
+            }
+            QSlider#pointSlider::handle:horizontal {
+                background: #7DAED3;
+                border: 1px solid #32506a;
+                width: 14px;
+                margin: -6px 0;
+            }
+            QLabel#hintText {
+                color: #95a2ad;
+                font-size: 12px;
+            }
+            QPushButton#overwriteBtn {
+                background-color: #ff8427;
+                color: #102132;
+                border: 3px solid #7DAED3;
+                font-size: 16px;
+                font-weight: 700;
+            }
+            QPushButton#overwriteBtn[confirm="true"] {
+                background-color: #d33c24;
+                color: #f8fcff;
+                font-size: 14px;
+            }
+            QPushButton#saveAsBtn {
+                background-color: #29b34c;
+                color: #102132;
+                border: 3px solid #7DAED3;
+                font-size: 16px;
+                font-weight: 700;
+            }
+            QPushButton#overwriteBtn:disabled, QPushButton#saveAsBtn:disabled {
+                background-color: #5d5d5d;
+                color: #c5c5c5;
+                border: 2px solid #6d6d6d;
+            }
+            QPushButton#auxBtn {
+                background-color: #142C3F;
+                color: #e8f3fb;
+                border: 1px solid #7DAED3;
+                padding: 8px 16px;
+                font-size: 13px;
+                font-weight: 600;
+            }
+            QPushButton#auxBtn:hover {
+                background-color: #1a3b55;
+            }
+            QPushButton#frameNudgeBtn {
+                background-color: #10161d;
+                color: #dbeaf7;
+                border: 1px solid #547899;
+                font-size: 16px;
+                font-weight: 700;
+                padding: 0px;
+            }
+            QPushButton#frameNudgeBtn:hover {
+                border: 1px solid #7DAED3;
+            }
+            QPushButton#iconBtn {
+                background-color: #142C3F;
+                color: #e8f3fb;
+                border: 1px solid #7DAED3;
+                padding: 4px;
+            }
+            QPushButton#iconBtn:hover {
+                background-color: #1a3b55;
+            }
+            QLabel#nudgeHint {
+                color: #95a2ad;
+                font-size: 10px;
+            }
+            QLabel#durationSummary {
+                color: #c8d7e3;
+                font-size: 26px;
+                font-weight: 600;
+            }
+            QLabel#statusText {
+                color: #9db1c1;
+                font-size: 12px;
+            }
+            QWidget#successOverlay {
+                background-color: rgba(25, 120, 45, 180);
+            }
+            QLabel#successOverlayLabel {
+                color: #ffffff;
+                font-size: 190px;
+                font-weight: 800;
+            }
+            QLabel#successOverlaySubtext {
+                color: #e8f7ee;
+                font-size: 18px;
+                font-weight: 600;
+            }
+            """
+        )
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._position_success_overlay()
+        self._refresh_preview_pixmaps()
+
+    def _position_success_overlay(self):
+        if self.centralWidget() is None:
+            return
+        self.success_overlay.setGeometry(self.centralWidget().rect())
+
+    def _build_menu(self):
+        tools_menu = self.menuBar().addMenu("Tools")
+
+        configure_action = QAction("Configure ffmpeg / ffprobe...", self)
+        configure_action.triggered.connect(self.configure_tools)
+        tools_menu.addAction(configure_action)
+
+        redetect_action = QAction("Redetect Clip FPS", self)
+        redetect_action.triggered.connect(self.detect_fps)
+        tools_menu.addAction(redetect_action)
+
+        view_log_action = QAction("View Log", self)
+        view_log_action.triggered.connect(self.view_log)
+        tools_menu.addAction(view_log_action)
+
+    def view_log(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Operation Log")
+        dialog.resize(760, 420)
+
+        layout = QVBoxLayout(dialog)
+        log_view = QLabel("\n".join(self.log_lines) if self.log_lines else "No log entries yet.")
+        log_view.setWordWrap(True)
+        log_view.setStyleSheet("color: #dce7f0; font-size: 12px;")
+
+        wrapper = QWidget()
+        wrapper_layout = QVBoxLayout(wrapper)
+        wrapper_layout.setContentsMargins(8, 8, 8, 8)
+        wrapper_layout.addWidget(log_view)
+        wrapper.setStyleSheet("background-color: #0b1117; border: 1px solid #284056;")
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dialog.reject)
+        buttons.accepted.connect(dialog.accept)
+
+        layout.addWidget(wrapper)
+        layout.addWidget(buttons)
+        dialog.exec()
+
+    def browse_exe(self, line_edit: QLineEdit):
+        path, _ = QFileDialog.getOpenFileName(self, "Select executable")
+        if path:
+            line_edit.setText(path)
+
+    def configure_tools(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Tool Paths")
+
+        layout = QGridLayout(dialog)
+
+        ffmpeg_edit = QLineEdit(self.ffmpeg_path)
+        ffprobe_edit = QLineEdit(self.ffprobe_path)
+
+        ffmpeg_browse = QPushButton("Browse")
+        ffmpeg_browse.clicked.connect(lambda: self.browse_exe(ffmpeg_edit))
+
+        ffprobe_browse = QPushButton("Browse")
+        ffprobe_browse.clicked.connect(lambda: self.browse_exe(ffprobe_edit))
+
+        layout.addWidget(QLabel("ffmpeg path:"), 0, 0)
+        layout.addWidget(ffmpeg_edit, 0, 1)
+        layout.addWidget(ffmpeg_browse, 0, 2)
+        layout.addWidget(QLabel("ffprobe path:"), 1, 0)
+        layout.addWidget(ffprobe_edit, 1, 1)
+        layout.addWidget(ffprobe_browse, 1, 2)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons, 2, 0, 1, 3)
+
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.ffmpeg_path = ffmpeg_edit.text().strip() or self.ffmpeg_path
+            self.ffprobe_path = ffprobe_edit.text().strip() or self.ffprobe_path
+            self.append_log("Tool paths updated.")
+            self.detect_fps()
+
+    def select_clip(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select clip",
+            "",
+            "Video Files (*.mp4 *.mov *.mxf *.mkv *.avi *.mpg *.mpeg *.mts *.m2ts *.wmv *.webm);;All Files (*.*)",
+        )
+        if path:
+            self.set_clip(path)
+
+    def set_clip(self, path: str):
+        self.clip_path = path
+        self.clip_path_label.setText(path)
+        self.selection_player.setSource(QUrl.fromLocalFile(path))
+        self.append_log(f"Clip selected: {path}")
+        self.detect_fps()
+
+    def play_selection_preview(self):
+        current = self._current_preview_seconds()
+        if current is None or not self.clip_path:
+            self.append_log("Selection preview unavailable. Select clip and valid time range first.")
+            return
+
+        start_seconds, end_seconds = current
+        self.selection_stop_ms = int(end_seconds * 1000)
+        start_ms = int(start_seconds * 1000)
+        current_pos = self.selection_player.position()
+        if self.selection_player.source().isEmpty():
+            self.selection_player.setSource(QUrl.fromLocalFile(self.clip_path))
+            current_pos = -1
+        if current_pos < start_ms or current_pos > self.selection_stop_ms:
+            self.selection_player.setPosition(start_ms)
+        self.selection_player.play()
+        self.selection_stop_timer.start()
+        self.append_log("Playing selected in/out preview.")
+
+    def stop_selection_preview(self):
+        self.selection_stop_timer.stop()
+        self.selection_player.pause()
+
+    def _on_selection_playback_tick(self):
+        if self.selection_stop_ms < 0:
+            return
+        if self.selection_player.position() >= self.selection_stop_ms:
+            self.selection_stop_timer.stop()
+            self.selection_player.pause()
+
+    def _current_trim_duration_seconds(self) -> float | None:
+        if not self.clip_fps:
+            return None
+        current = self._current_preview_seconds()
+        if current is None:
+            return None
+        start_seconds, end_seconds = current
+        frame_duration = 1.0 / self.clip_fps
+        return max(0.0, (end_seconds - start_seconds) + frame_duration)
+
+    def _update_duration_labels(self):
+        original_text = safe_duration_to_timecode_display(self.clip_duration_seconds, self.clip_fps)
+        trimmed_text = safe_duration_to_timecode_display(self._current_trim_duration_seconds(), self.clip_fps)
+        self.original_duration_label.setText(f"Original Clip Time: {original_text}")
+        self.trimmed_duration_label.setText(f"Trimmed Clip Time: {trimmed_text}")
+
+    def _on_selection_playback_state_changed(self, state):
+        if state == QMediaPlayer.PlaybackState.PlayingState:
+            self.play_pause_button.setToolTip("Pause")
+        else:
+            self.play_pause_button.setToolTip("Play")
+        self._refresh_transport_icons()
+
+    def _refresh_transport_icons(self):
+        self.jump_start_button.setIcon(self._accent_icon(QStyle.StandardPixmap.SP_MediaSkipBackward))
+        self.jump_start_button.setText("")
+        self.jump_end_button.setIcon(self._accent_icon(QStyle.StandardPixmap.SP_MediaSkipForward))
+        self.jump_end_button.setText("")
+
+        if self.selection_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            icon = self._accent_icon(QStyle.StandardPixmap.SP_MediaPause)
+        else:
+            icon = self._accent_icon(QStyle.StandardPixmap.SP_MediaPlay)
+        self.play_pause_button.setIcon(icon)
+        self.play_pause_button.setText("")
+
+    def toggle_play_pause(self):
+        if self.selection_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.stop_selection_preview()
+        else:
+            self.play_selection_preview()
+
+    def jump_to_selection_start(self):
+        current = self._current_preview_seconds()
+        if current is None or not self.clip_path:
+            return
+        start_seconds, _ = current
+        if self.selection_player.source().isEmpty():
+            self.selection_player.setSource(QUrl.fromLocalFile(self.clip_path))
+        self.selection_player.setPosition(int(start_seconds * 1000))
+
+    def jump_to_selection_end(self):
+        current = self._current_preview_seconds()
+        if current is None or not self.clip_path:
+            return
+        _, end_seconds = current
+        if self.selection_player.source().isEmpty():
+            self.selection_player.setSource(QUrl.fromLocalFile(self.clip_path))
+        self.selection_player.setPosition(int(end_seconds * 1000))
+
+    def _on_volume_changed(self, value: int):
+        self.selection_audio.setVolume(max(0.0, min(1.0, value / 100.0)))
+        if value > 0 and self.selection_audio.isMuted():
+            self.selection_audio.setMuted(False)
+        self._refresh_mute_button_icon()
+
+    def toggle_mute(self):
+        muted = not self.selection_audio.isMuted()
+        self.selection_audio.setMuted(muted)
+        self._refresh_mute_button_icon()
+
+    def _refresh_mute_button_icon(self):
+        if self.selection_audio.isMuted():
+            icon = self._accent_icon(QStyle.StandardPixmap.SP_MediaVolumeMuted)
+            self.mute_button.setToolTip("Unmute")
+        else:
+            icon = self._accent_icon(QStyle.StandardPixmap.SP_MediaVolume)
+            self.mute_button.setToolTip("Mute")
+        self.mute_button.setIcon(icon)
+        self.mute_button.setText("")
+
+    def toggle_selection_fullscreen(self):
+        self.selection_video.setFullScreen(not self.selection_video.isFullScreen())
+        self._refresh_fullscreen_button_icon()
+
+    def _refresh_fullscreen_button_icon(self):
+        if self.selection_video.isFullScreen():
+            icon = self._fullscreen_icon(is_exit=True)
+            self.fullscreen_button.setToolTip("Exit Fullscreen")
+        else:
+            icon = self._fullscreen_icon(is_exit=False)
+            self.fullscreen_button.setToolTip("Fullscreen")
+        self.fullscreen_button.setIcon(icon)
+        self.fullscreen_button.setText("")
+
+    def _fullscreen_icon(self, is_exit: bool) -> QIcon:
+        pix = QPixmap(20, 20)
+        pix.fill(Qt.GlobalColor.transparent)
+
+        painter = QPainter(pix)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        pen = QPen(QColor("#7DAED3"))
+        pen.setWidth(2)
+        painter.setPen(pen)
+
+        if is_exit:
+            # Restore icon: overlapping rectangles.
+            painter.drawRect(5, 7, 8, 8)
+            painter.drawRect(7, 5, 8, 8)
+        else:
+            # Fullscreen icon: four outward corner brackets.
+            painter.drawLine(4, 8, 4, 4)
+            painter.drawLine(4, 4, 8, 4)
+
+            painter.drawLine(12, 4, 16, 4)
+            painter.drawLine(16, 4, 16, 8)
+
+            painter.drawLine(4, 12, 4, 16)
+            painter.drawLine(4, 16, 8, 16)
+
+            painter.drawLine(16, 12, 16, 16)
+            painter.drawLine(12, 16, 16, 16)
+
+        painter.end()
+        return QIcon(pix)
+
+    def _accent_icon(self, standard_pixmap: QStyle.StandardPixmap) -> QIcon:
+        base_icon = self.style().standardIcon(standard_pixmap)
+        source = base_icon.pixmap(20, 20)
+        if source.isNull():
+            return base_icon
+
+        tinted = QPixmap(source.size())
+        tinted.fill(Qt.GlobalColor.transparent)
+
+        painter = QPainter(tinted)
+        painter.drawPixmap(0, 0, source)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+        painter.fillRect(tinted.rect(), QColor("#7DAED3"))
+        painter.end()
+        return QIcon(tinted)
+
+    def _set_activity(self, is_loading: bool, message: str = ""):
+        self.loading_row.setVisible(is_loading)
+        if is_loading and message:
+            self.loading_label.setText(message)
+
+        self.drop_select_button.setEnabled(not is_loading)
+        self.clear_file_button.setEnabled(not is_loading)
+        self.reset_time_button.setEnabled(not is_loading)
+        self.start_tc_edit.setEnabled(not is_loading)
+        self.end_tc_edit.setEnabled(not is_loading)
+        self.start_frame_minus_button.setEnabled(not is_loading)
+        self.start_frame_plus_button.setEnabled(not is_loading)
+        self.end_frame_minus_button.setEnabled(not is_loading)
+        self.end_frame_plus_button.setEnabled(not is_loading)
+        self.jump_start_button.setEnabled(not is_loading)
+        self.play_pause_button.setEnabled(not is_loading)
+        self.jump_end_button.setEnabled(not is_loading)
+        self.mute_button.setEnabled(not is_loading)
+        self.volume_slider.setEnabled(not is_loading)
+        self.fullscreen_button.setEnabled(not is_loading)
+        self.start_slider.setEnabled((not is_loading) and self.start_slider.maximum() > 0)
+        self.end_slider.setEnabled((not is_loading) and self.end_slider.maximum() > 0)
+        self.overwrite_button.setEnabled(not is_loading)
+        self.save_as_button.setEnabled(not is_loading)
+
+    def _nudge_start_frame(self, delta: int):
+        self._nudge_frame_bound(delta, is_start=True)
+
+    def _nudge_end_frame(self, delta: int):
+        self._nudge_frame_bound(delta, is_start=False)
+
+    def _nudge_frame_bound(self, delta: int, is_start: bool):
+        if not self.clip_fps or self.start_slider.maximum() < 0:
+            return
+
+        max_frame = self.start_slider.maximum()
+        start_value = self.start_slider.value()
+        end_value = self.end_slider.value()
+
+        if is_start:
+            start_value = max(0, min(max_frame, start_value + delta))
+            if start_value > end_value:
+                end_value = start_value
+        else:
+            end_value = max(0, min(max_frame, end_value + delta))
+            if end_value < start_value:
+                start_value = end_value
+
+        self.syncing_slider_timecode = True
+        self.start_slider.setValue(start_value)
+        self.end_slider.setValue(end_value)
+        self.start_tc_edit.setText(frames_to_timecode_text(start_value, self.clip_fps))
+        self.end_tc_edit.setText(frames_to_timecode_text(end_value, self.clip_fps))
+        self.syncing_slider_timecode = False
+        self._schedule_preview_refresh()
+        self._update_duration_labels()
+
+    def _arm_overwrite_confirmation(self):
+        self.overwrite_confirm_armed = True
+        self.overwrite_button.setProperty("confirm", "true")
+        self.overwrite_button.setText("Confirm\nOverwrite")
+        self.overwrite_button.style().unpolish(self.overwrite_button)
+        self.overwrite_button.style().polish(self.overwrite_button)
+        QTimer.singleShot(4000, self._reset_overwrite_confirmation)
+
+    def _reset_overwrite_confirmation(self):
+        if not self.overwrite_confirm_armed:
+            return
+        self.overwrite_confirm_armed = False
+        self.overwrite_button.setProperty("confirm", "false")
+        self.overwrite_button.setText("Overwrite (Save)")
+        self.overwrite_button.style().unpolish(self.overwrite_button)
+        self.overwrite_button.style().polish(self.overwrite_button)
+
+    def _show_success_overlay(self):
+        self.selection_video_was_visible = self.selection_video.isVisible()
+        if self.selection_video_was_visible:
+            self.selection_video.hide()
+        self._position_success_overlay()
+        self.success_overlay.show()
+        self.success_overlay.raise_()
+
+    def _hide_success_overlay(self):
+        self.success_overlay.hide()
+        if self.selection_video_was_visible:
+            self.selection_video.show()
+
+    def _start_post_save_countdown(self):
+        self.post_save_seconds_remaining = 5
+        self._update_post_save_subtext()
+        self._show_success_overlay()
+        self.post_save_countdown_timer.start()
+
+    def _update_post_save_subtext(self):
+        self.success_overlay_subtext.setText(
+            f"Autoclear selected file. {self.post_save_seconds_remaining}s (Click to keep)"
+        )
+
+    def _on_post_save_countdown_tick(self):
+        self.post_save_seconds_remaining -= 1
+        if self.post_save_seconds_remaining <= 0:
+            self.post_save_countdown_timer.stop()
+            self._hide_success_overlay()
+            self.append_log("Auto-clearing selected media after save.")
+            self.clear_file()
+            return
+
+        self._update_post_save_subtext()
+
+    def _on_success_overlay_clicked(self, event):
+        if self.post_save_countdown_timer.isActive():
+            self.post_save_countdown_timer.stop()
+            self._hide_success_overlay()
+            self.append_log("Auto-clear countdown dismissed. Selected media kept.")
+            return
+
+        self._hide_success_overlay()
+
+    def _start_metadata_load(self):
+        if not self.clip_path:
+            return
+
+        self._set_activity(True, "Analyzing media...")
+        self.append_log("Analyzing clip metadata...")
+
+        worker = MetadataWorker(self.ffprobe_path, self.clip_path)
+        worker.done.connect(self._on_metadata_loaded)
+        self.metadata_worker = worker
+        worker.start()
+
+    def _on_metadata_loaded(
+        self,
+        input_path: str,
+        fps: object,
+        duration_seconds: object,
+        aspect_ratio: object,
+        error_text: str,
+    ):
+        if input_path != self.clip_path:
+            return
+
+        self._set_activity(False)
+
+        if error_text:
+            self.clip_fps = None
+            self.clip_duration_seconds = None
+            self.preview_aspect_ratio = 16 / 9
+            self.clip_time_label.setText("Clip Time: --:--:--")
+            self.append_log(f"Metadata read error: {error_text}")
+            self._update_duration_labels()
+            return
+
+        if fps:
+            self.clip_fps = float(fps)
+            self.append_log(f"Detected FPS: {self.clip_fps:.3f}")
+        else:
+            self.clip_fps = None
+            self.append_log("Could not detect FPS via ffprobe. Check Tools > Configure ffmpeg / ffprobe...")
+
+        if duration_seconds:
+            self.clip_duration_seconds = float(duration_seconds)
+            self.clip_time_label.setText(f"Clip Time: {duration_to_display(self.clip_duration_seconds)}")
+            if self.clip_fps:
+                self.end_tc_edit.setText(duration_to_inclusive_end_timecode(self.clip_duration_seconds, self.clip_fps))
+        else:
+            self.clip_duration_seconds = None
+            self.clip_time_label.setText("Clip Time: --:--:--")
+
+        if aspect_ratio and float(aspect_ratio) > 0:
+            self.preview_aspect_ratio = float(aspect_ratio)
+        else:
+            self.preview_aspect_ratio = 16 / 9
+        self._refresh_preview_pixmaps()
+
+        self._configure_sliders_from_metadata()
+        self._update_duration_labels()
+        self._schedule_preview_refresh()
+
+    def _configure_sliders_from_metadata(self):
+        if not self.clip_fps or not self.clip_duration_seconds:
+            self.start_slider.setRange(0, 0)
+            self.end_slider.setRange(0, 0)
+            self.start_slider.setEnabled(False)
+            self.end_slider.setEnabled(False)
+            return
+
+        total_frames = max(1, math.floor(self.clip_duration_seconds * self.clip_fps + 1e-6))
+        max_frame = total_frames - 1
+
+        self.syncing_slider_timecode = True
+        self.start_slider.setRange(0, max_frame)
+        self.end_slider.setRange(0, max_frame)
+        self.start_slider.setValue(0)
+        self.end_slider.setValue(max_frame)
+        self.syncing_slider_timecode = False
+
+        self.start_slider.setEnabled(True)
+        self.end_slider.setEnabled(True)
+
+    def _timecode_text_to_frame(self, value: str) -> int:
+        if not self.clip_fps:
+            return 0
+        tc = parse_timecode_text(value)
+        seconds = timecode_to_seconds(tc, self.clip_fps)
+        return max(0, int(round(seconds * self.clip_fps)))
+
+    def _on_start_slider_changed(self, value: int):
+        if self.syncing_slider_timecode or not self.clip_fps:
+            return
+
+        self.syncing_slider_timecode = True
+        if value > self.end_slider.value():
+            self.end_slider.setValue(value)
+        self.start_tc_edit.setText(frames_to_timecode_text(value, self.clip_fps))
+        self.end_tc_edit.setText(frames_to_timecode_text(self.end_slider.value(), self.clip_fps))
+        self.syncing_slider_timecode = False
+        self._schedule_preview_refresh()
+        self._update_duration_labels()
+
+    def _on_end_slider_changed(self, value: int):
+        if self.syncing_slider_timecode or not self.clip_fps:
+            return
+
+        self.syncing_slider_timecode = True
+        if value < self.start_slider.value():
+            self.start_slider.setValue(value)
+        self.start_tc_edit.setText(frames_to_timecode_text(self.start_slider.value(), self.clip_fps))
+        self.end_tc_edit.setText(frames_to_timecode_text(value, self.clip_fps))
+        self.syncing_slider_timecode = False
+        self._schedule_preview_refresh()
+        self._update_duration_labels()
+
+    def _sync_sliders_from_timecodes(self):
+        if self.syncing_slider_timecode or not self.clip_fps or self.start_slider.maximum() <= 0:
+            return
+
+        max_frame = self.start_slider.maximum()
+
+        try:
+            start_frame = min(max_frame, self._timecode_text_to_frame(self.start_tc_edit.text()))
+            end_frame = min(max_frame, self._timecode_text_to_frame(self.end_tc_edit.text()))
+        except Exception:
+            return
+
+        if start_frame > end_frame:
+            end_frame = start_frame
+
+        self.syncing_slider_timecode = True
+        self.start_slider.setValue(start_frame)
+        self.end_slider.setValue(end_frame)
+        self.start_tc_edit.setText(frames_to_timecode_text(start_frame, self.clip_fps))
+        self.end_tc_edit.setText(frames_to_timecode_text(end_frame, self.clip_fps))
+        self.syncing_slider_timecode = False
+        self._schedule_preview_refresh()
+        self._update_duration_labels()
+
+    def _schedule_preview_refresh(self):
+        if not self.clip_path or not self.clip_fps:
+            return
+        self.preview_timer.start()
+
+    def _current_preview_seconds(self) -> tuple[float, float] | None:
+        if not self.clip_fps:
+            return None
+        try:
+            start_seconds = timecode_to_seconds(parse_timecode_text(self.start_tc_edit.text()), self.clip_fps)
+            end_seconds = timecode_to_seconds(parse_timecode_text(self.end_tc_edit.text()), self.clip_fps)
+        except Exception:
+            return None
+
+        if end_seconds < start_seconds:
+            end_seconds = start_seconds
+        return start_seconds, end_seconds
+
+    def _request_preview_now(self):
+        current = self._current_preview_seconds()
+        if current is None or not self.clip_path:
+            return
+
+        if self.preview_worker is not None and self.preview_worker.isRunning():
+            self.preview_pending = True
+            return
+
+        start_seconds, end_seconds = current
+        self.preview_request_id += 1
+        worker = PreviewWorker(
+            request_id=self.preview_request_id,
+            ffmpeg_path=self.ffmpeg_path,
+            input_path=self.clip_path,
+            start_seconds=start_seconds,
+            end_seconds=end_seconds,
+        )
+        worker.done.connect(self._on_preview_ready)
+        self.preview_worker = worker
+        worker.start()
+
+    def _apply_preview_image(self, label: QLabel, data: bytes):
+        if not data:
+            if label is self.start_preview:
+                self.start_preview_source = QPixmap()
+            elif label is self.end_preview:
+                self.end_preview_source = QPixmap()
+            label.setText("No Preview")
+            label.setPixmap(QPixmap())
+            return
+
+        pix = QPixmap()
+        if not pix.loadFromData(data):
+            if label is self.start_preview:
+                self.start_preview_source = QPixmap()
+            elif label is self.end_preview:
+                self.end_preview_source = QPixmap()
+            label.setText("No Preview")
+            label.setPixmap(QPixmap())
+            return
+
+        if label is self.start_preview:
+            self.start_preview_source = pix
+        elif label is self.end_preview:
+            self.end_preview_source = pix
+        scaled = pix.scaled(label.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        label.setText("")
+        label.setPixmap(scaled)
+
+    def _refresh_preview_pixmaps(self):
+        self._rescale_preview_label(self.start_preview, self.start_preview_source)
+        self._rescale_preview_label(self.end_preview, self.end_preview_source)
+
+    def _rescale_preview_label(self, label: QLabel, source_pixmap: QPixmap):
+        if source_pixmap.isNull() or label.width() <= 0 or label.height() <= 0:
+            return
+        scaled = source_pixmap.scaled(
+            label.size(),
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        label.setPixmap(scaled)
+
+    def _on_preview_ready(self, request_id: int, start_png: bytes, end_png: bytes, error_text: str):
+        if request_id != self.preview_request_id:
+            return
+
+        self.preview_worker = None
+        if error_text:
+            self.append_log(f"Preview update error: {error_text}")
+            return
+
+        self._apply_preview_image(self.start_preview, start_png)
+        self._apply_preview_image(self.end_preview, end_png)
+
+        if self.preview_pending:
+            self.preview_pending = False
+            self._request_preview_now()
+
+    def clear_file(self):
+        if self.post_save_countdown_timer.isActive():
+            self.post_save_countdown_timer.stop()
+            self._hide_success_overlay()
+        self.stop_selection_preview()
+        if self.selection_video.isFullScreen():
+            self.selection_video.setFullScreen(False)
+        self.selection_player.setSource(QUrl())
+        self.selection_stop_ms = -1
+        self.play_pause_button.setToolTip("Play")
+        self._refresh_transport_icons()
+        self._reset_overwrite_confirmation()
+        self.clip_path = ""
+        self.clip_fps = None
+        self.clip_duration_seconds = None
+        self.clip_path_label.setText("No clip selected")
+        self.clip_time_label.setText("Clip Time: --:--:--")
+        self.start_tc_edit.setText("00:00:00:00")
+        self.end_tc_edit.setText("00:00:00:00")
+        self.start_preview.setText("No Preview")
+        self.start_preview_source = QPixmap()
+        self.start_preview.setPixmap(QPixmap())
+        self.end_preview.setText("No Preview")
+        self.end_preview_source = QPixmap()
+        self.end_preview.setPixmap(QPixmap())
+        self.preview_aspect_ratio = 16 / 9
+        self.start_slider.setRange(0, 0)
+        self.end_slider.setRange(0, 0)
+        self._set_activity(False)
+        self._update_duration_labels()
+        self.append_log("Clip cleared.")
+
+    def reset_time_fields(self):
+        if self.clip_duration_seconds and self.clip_fps:
+            end_text = duration_to_inclusive_end_timecode(self.clip_duration_seconds, self.clip_fps)
+            self.syncing_slider_timecode = True
+            self.start_tc_edit.setText("00:00:00:00")
+            self.end_tc_edit.setText(end_text)
+            self.start_slider.setValue(self.start_slider.minimum())
+            self.end_slider.setValue(self.end_slider.maximum())
+            self.syncing_slider_timecode = False
+            self._update_duration_labels()
+            self.append_log("Time fields reset to full clip range.")
+        else:
+            self.syncing_slider_timecode = True
+            self.start_tc_edit.setText("00:00:00:00")
+            self.end_tc_edit.setText("00:00:00:00")
+            self.start_slider.setRange(0, 0)
+            self.end_slider.setRange(0, 0)
+            self.syncing_slider_timecode = False
+            self._update_duration_labels()
+            self.append_log("Time fields reset.")
+
+    def dragEnterEvent(self, event: QDragEnterEvent):
+        if event.mimeData().hasUrls():
+            for url in event.mimeData().urls():
+                if url.isLocalFile() and self._looks_like_video(url.toLocalFile()):
+                    event.acceptProposedAction()
+                    return
+        event.ignore()
+
+    def dropEvent(self, event: QDropEvent):
+        if not event.mimeData().hasUrls():
+            return
+        for url in event.mimeData().urls():
+            if url.isLocalFile() and self._looks_like_video(url.toLocalFile()):
+                self.set_clip(url.toLocalFile())
+                event.acceptProposedAction()
+                return
+        self.append_log("Dropped file is not a recognized video extension.")
+
+    def _looks_like_video(self, path: str) -> bool:
+        return os.path.splitext(path)[1].lower() in VIDEO_EXTENSIONS
+
+    def detect_fps(self):
+        if not self.clip_path:
+            return
+
+        self._start_metadata_load()
+
+    def _validate(self) -> tuple[float, float]:
+        if not self.clip_path:
+            raise ValueError("Please select a clip first.")
+
+        ffmpeg_path = self.ffmpeg_path.strip()
+        if not ffmpeg_path:
+            raise ValueError("Please provide ffmpeg path or command name.")
+
+        try:
+            probe_result = subprocess.run(
+                [ffmpeg_path, "-version"],
+                capture_output=True,
+                text=True,
+                check=False,
+                **subprocess_hidden_kwargs(),
+            )
+        except Exception as exc:
+            raise ValueError(f"Could not execute ffmpeg at '{ffmpeg_path}': {exc}") from exc
+
+        if probe_result.returncode != 0:
+            raise ValueError(
+                "ffmpeg is not available. Bundle ffmpeg.exe with the app or browse to its location."
+            )
+
+        if not self.clip_fps:
+            raise ValueError("Clip FPS is not available. Use Tools > Configure ffmpeg / ffprobe... and reselect clip.")
+
+        start = timecode_to_seconds(parse_timecode_text(self.start_tc_edit.text()), self.clip_fps)
+        end = timecode_to_seconds(parse_timecode_text(self.end_tc_edit.text()), self.clip_fps)
+
+        if end < start:
+            raise ValueError("End timecode must be >= start timecode.")
+
+        return start, end
+
+    def _start_trim(self, output_path: str, overwrite_existing_file: bool):
+        self.stop_selection_preview()
+        start, end = self._validate()
+        self._set_activity(True, "Saving clip...")
+
+        worker = TrimWorker(
+            ffmpeg_path=self.ffmpeg_path,
+            input_path=self.clip_path,
+            output_path=output_path,
+            start_seconds=start,
+            end_seconds_inclusive=end,
+            fps=self.clip_fps,
+            overwrite_existing_file=overwrite_existing_file,
+        )
+        worker.log.connect(self.append_log)
+        worker.done.connect(self._on_trim_done)
+        worker.failed.connect(self._on_trim_failed)
+        self.worker = worker
+
+        self.append_log("Starting trim...")
+        worker.start()
+
+    def overwrite_save(self):
+        self.stop_selection_preview()
+        if not self.clip_path:
+            QMessageBox.warning(self, "No clip", "Select a clip first.")
+            return
+
+        if not self.overwrite_confirm_armed:
+            self._arm_overwrite_confirmation()
+            self.append_log("Click Overwrite again to confirm replacing original file.")
+            return
+
+        self._reset_overwrite_confirmation()
+        self._start_trim(self.clip_path, overwrite_existing_file=True)
+
+    def save_as(self):
+        self.stop_selection_preview()
+        self._reset_overwrite_confirmation()
+        if not self.clip_path:
+            QMessageBox.warning(self, "No clip", "Select a clip first.")
+            return
+
+        root, ext = os.path.splitext(self.clip_path)
+        suggested = root + "_trimmed" + ext
+
+        output_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save trimmed clip as",
+            suggested,
+            "All Files (*.*)",
+        )
+
+        if output_path:
+            self._start_trim(output_path, overwrite_existing_file=True)
+
+    def _on_trim_done(self, output_path: str):
+        self._set_activity(False)
+        self.append_log(f"Trim completed: {output_path}")
+        self._start_post_save_countdown()
+
+    def _on_trim_failed(self, message: str):
+        self._set_activity(False)
+        self.append_log("Trim failed:\n" + message)
+        QMessageBox.critical(self, "Trim failed", message)
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    window = MainWindow()
+    window.show()
+    sys.exit(app.exec())

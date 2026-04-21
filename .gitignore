@@ -1,0 +1,32 @@
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python tooling caches
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# Build artifacts
+build/
+dist/
+portable/
+*.spec
+
+# Local temporary/backup files
+*.bak
+*.tmp
+*.temp
+
+# Downloaded archives / generated binaries
+ffmpeg-release-essentials.zip
+ffmpeg/*.exe
+ffmpeg/*.zip
+
+# Optional local dependency cache (large wheel files)
+vendor/wheels/
