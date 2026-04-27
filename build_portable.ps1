@@ -98,6 +98,7 @@ Invoke-Step "Building executable with PyInstaller" {
     & $python -m PyInstaller `
         --noconfirm `
         --clean `
+        --onefile `
         --windowed `
         --name ClipTrimmer `
         --add-binary "ffmpeg\\ffmpeg.exe;ffmpeg" `
@@ -108,23 +109,22 @@ Invoke-Step "Building executable with PyInstaller" {
 }
 
 $portableRoot = Join-Path $root "portable"
-$portableApp = Join-Path $portableRoot "ClipTrimmer"
+$portableExe = Join-Path $portableRoot "ClipTrimmer.exe"
 
 if (-not (Test-Path $portableRoot)) {
     New-Item -ItemType Directory -Path $portableRoot | Out-Null
 }
 
-if (Test-Path $portableApp) {
+if (Test-Path $portableExe) {
     try {
-        Remove-Item $portableApp -Recurse -Force
+        Remove-Item $portableExe -Force
     }
     catch {
-        throw "Could not overwrite $portableApp. Close any running ClipTrimmer.exe and retry."
+        throw "Could not overwrite $portableExe. Close any running ClipTrimmer.exe and retry."
     }
 }
 
-New-Item -ItemType Directory -Path $portableApp | Out-Null
-Copy-Item (Join-Path $safeProject "dist\ClipTrimmer\*") $portableApp -Recurse -Force
+Copy-Item (Join-Path $safeProject "dist\ClipTrimmer.exe") $portableExe -Force
 
 $zipPath = Join-Path $portableRoot "ClipTrimmer-portable.zip"
 if (Test-Path $zipPath) {
@@ -137,12 +137,12 @@ if (Test-Path $zipPath) {
 }
 
 try {
-    Compress-Archive -Path "$portableApp\*" -DestinationPath $zipPath -Force
+    Compress-Archive -Path $portableExe -DestinationPath $zipPath -Force
 }
 catch {
-    Write-Warning "Zip creation failed due to a file lock. The portable folder build is still valid: $portableApp"
+    Write-Warning "Zip creation failed due to a file lock. The one-file executable is still valid: $portableExe"
 }
 
 Write-Host "Portable build ready:" -ForegroundColor Green
-Write-Host "  Folder: $portableApp"
+Write-Host "  EXE:    $portableExe"
 Write-Host "  Zip:    $zipPath"

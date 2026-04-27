@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 
-from PySide6.QtCore import QThread, Signal, Qt, QTimer, QUrl
+from PySide6.QtCore import QPoint, QThread, Signal, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QAction, QColor, QDragEnterEvent, QDropEvent, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
@@ -269,6 +269,237 @@ class PreviewWorker(QThread):
             self.done.emit(self.request_id, b"", b"", str(exc))
 
 
+class RangeSlider(QWidget):
+    rangeChanged = Signal(int, int)
+    playheadMoved = Signal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._minimum = 0
+        self._maximum = 0
+        self._low = 0
+        self._high = 0
+        self._playhead = 0
+        self._active_handle: str | None = None
+        self._handle_radius = 7
+        self._tick_step_frames = 0
+        self._fps: float | None = None
+        self.setMinimumHeight(108)
+
+    def sizeHint(self) -> QSize:
+        return QSize(240, 108)
+
+    def minimum(self) -> int:
+        return self._minimum
+
+    def maximum(self) -> int:
+        return self._maximum
+
+    def lowValue(self) -> int:
+        return self._low
+
+    def highValue(self) -> int:
+        return self._high
+
+    def playheadValue(self) -> int:
+        return self._playhead
+
+    def setRange(self, minimum: int, maximum: int):
+        self._minimum = int(minimum)
+        self._maximum = int(maximum)
+        if self._maximum < self._minimum:
+            self._maximum = self._minimum
+        self.setValues(self._low, self._high)
+        self.setPlayheadValue(self._playhead)
+
+    def setValues(self, low: int, high: int):
+        clamped_low = max(self._minimum, min(self._maximum, int(low)))
+        clamped_high = max(self._minimum, min(self._maximum, int(high)))
+        if clamped_low > clamped_high:
+            clamped_high = clamped_low
+
+        changed = (clamped_low != self._low) or (clamped_high != self._high)
+        self._low = clamped_low
+        self._high = clamped_high
+        self.update()
+        if changed:
+            self.rangeChanged.emit(self._low, self._high)
+
+    def setPlayheadValue(self, value: int):
+        clamped = max(self._minimum, min(self._maximum, int(value)))
+        if clamped != self._playhead:
+            self._playhead = clamped
+            self.update()
+        else:
+            self.update()
+
+    def setTickStepFrames(self, frames: int):
+        self._tick_step_frames = max(0, int(frames))
+        self.update()
+
+    def setFps(self, fps: float | None):
+        self._fps = float(fps) if fps and fps > 0 else None
+        self.update()
+
+    def _label_text_for_frame(self, frame: int, prefix: str) -> str:
+        if self._fps and self._fps > 0:
+            return f"{prefix} {frames_to_timecode_text(frame, self._fps)}"
+        return f"{prefix} {int(frame)}"
+
+    def _tick_text_for_frame(self, frame: int) -> str:
+        if self._fps and self._fps > 0:
+            total_seconds = max(0, int(round(frame / self._fps)))
+            hours = total_seconds // 3600
+            minutes = (total_seconds % 3600) // 60
+            seconds = total_seconds % 60
+            if hours > 0:
+                return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+            return f"{minutes:02d}:{seconds:02d}"
+        return str(int(frame))
+
+    def _value_to_x(self, value: int) -> int:
+        left = self._handle_radius
+        right = max(left + 1, self.width() - self._handle_radius)
+        if self._maximum <= self._minimum:
+            return left
+        ratio = (value - self._minimum) / (self._maximum - self._minimum)
+        return int(round(left + ratio * (right - left)))
+
+    def _x_to_value(self, x: int) -> int:
+        left = self._handle_radius
+        right = max(left + 1, self.width() - self._handle_radius)
+        clamped_x = max(left, min(right, x))
+        if right <= left or self._maximum <= self._minimum:
+            return self._minimum
+        ratio = (clamped_x - left) / (right - left)
+        return int(round(self._minimum + ratio * (self._maximum - self._minimum)))
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        groove_y = self.height() - 58
+        low_x = self._value_to_x(self._low)
+        high_x = self._value_to_x(self._high)
+        playhead_x = self._value_to_x(self._playhead)
+        metrics = painter.fontMetrics()
+        label_h = metrics.height() + 6
+        out_y = groove_y + 8
+        tick_label_baseline_y = out_y + label_h + metrics.ascent() + 4
+
+        # Draw subtle major/minor ticks so timing scale remains readable at many clip lengths.
+        if self._tick_step_frames > 0 and self._maximum > self._minimum:
+            minor_step = max(1, self._tick_step_frames // 2)
+            painter.setPen(QPen(QColor("#354553"), 1))
+            tick_value = self._minimum + minor_step
+            while tick_value < self._maximum:
+                x = self._value_to_x(tick_value)
+                painter.drawLine(x, groove_y - 8, x, groove_y + 8)
+                tick_value += minor_step
+
+            painter.setPen(QPen(QColor("#5b7488"), 1))
+            tick_value = self._minimum
+            label_pen = QPen(QColor("#9db2c3"), 1)
+            last_label_right = -9999
+            while tick_value <= self._maximum:
+                x = self._value_to_x(tick_value)
+                painter.drawLine(x, groove_y - 11, x, groove_y + 11)
+
+                label = self._tick_text_for_frame(tick_value)
+                label_width = metrics.horizontalAdvance(label)
+                label_x = max(0, min(self.width() - label_width, x - (label_width // 2)))
+                if label_x > (last_label_right + 8):
+                    painter.setPen(label_pen)
+                    painter.drawText(label_x, tick_label_baseline_y, label)
+                    painter.setPen(QPen(QColor("#5b7488"), 1))
+                    last_label_right = label_x + label_width
+                tick_value += self._tick_step_frames
+            x_end = self._value_to_x(self._maximum)
+            painter.drawLine(x_end, groove_y - 11, x_end, groove_y + 11)
+
+        painter.setPen(QPen(QColor("#2f3f4d"), 3))
+        painter.drawLine(self._handle_radius, groove_y, self.width() - self._handle_radius, groove_y)
+
+        painter.setPen(QPen(QColor("#7DAED3"), 3))
+        painter.drawLine(low_x, groove_y, high_x, groove_y)
+
+        painter.setBrush(QColor("#7DAED3"))
+        painter.setPen(QPen(QColor("#32506a"), 1))
+        painter.drawEllipse(low_x - self._handle_radius, groove_y - self._handle_radius, self._handle_radius * 2, self._handle_radius * 2)
+        painter.drawEllipse(high_x - self._handle_radius, groove_y - self._handle_radius, self._handle_radius * 2, self._handle_radius * 2)
+        painter.setBrush(QColor("#dcebf7"))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawEllipse(low_x - 2, groove_y - 2, 4, 4)
+        painter.drawEllipse(high_x - 2, groove_y - 2, 4, 4)
+
+        painter.setPen(QPen(QColor("#f2c75e"), 1))
+        painter.setBrush(QColor("#f2c75e"))
+        painter.drawPolygon([
+            QPoint(playhead_x, 10),
+            QPoint(playhead_x - 6, 2),
+            QPoint(playhead_x + 6, 2),
+        ])
+        painter.setPen(QPen(QColor("#f2c75e"), 2))
+        painter.drawLine(playhead_x, 10, playhead_x, groove_y + 8)
+
+        in_label = self._label_text_for_frame(self._low, "IN")
+        out_label = self._label_text_for_frame(self._high, "OUT")
+
+        in_w = metrics.horizontalAdvance(in_label) + 12
+        out_w = metrics.horizontalAdvance(out_label) + 12
+        in_y = 16
+
+        in_x = max(0, min(self.width() - in_w, low_x - (in_w // 2)))
+        out_x = max(0, min(self.width() - out_w, high_x - (out_w // 2)))
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#1f2f3d"))
+        painter.drawRoundedRect(in_x, in_y, in_w, label_h, 4, 4)
+        painter.drawRoundedRect(out_x, out_y, out_w, label_h, 4, 4)
+
+        painter.setPen(QPen(QColor("#dcebf7"), 1))
+        painter.drawText(in_x + 6, in_y + label_h - 4, in_label)
+        painter.drawText(out_x + 6, out_y + label_h - 4, out_label)
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        low_x = self._value_to_x(self._low)
+        high_x = self._value_to_x(self._high)
+        playhead_x = self._value_to_x(self._playhead)
+        press_x = event.position().x()
+        press_y = event.position().y()
+
+        # The top lane is dedicated to playhead jumps/drags so editors can click-scrub quickly.
+        if press_y <= 14:
+            self._active_handle = "playhead"
+            self.mouseMoveEvent(event)
+            return
+
+        if abs(press_x - playhead_x) <= 8 and press_y < self.height() - 10:
+            self._active_handle = "playhead"
+        elif abs(press_x - low_x) <= abs(press_x - high_x):
+            self._active_handle = "low"
+        else:
+            self._active_handle = "high"
+        self.mouseMoveEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._active_handle is None:
+            return
+        value = self._x_to_value(int(round(event.position().x())))
+        if self._active_handle == "playhead":
+            self.setPlayheadValue(value)
+            self.playheadMoved.emit(self._playhead)
+        elif self._active_handle == "low":
+            self.setValues(value, self._high)
+        else:
+            self.setValues(self._low, value)
+
+    def mouseReleaseEvent(self, event):
+        self._active_handle = None
+
+
 def read_clip_fps(ffprobe_path: str, input_path: str) -> float | None:
     cmd = [
         ffprobe_path,
@@ -503,6 +734,7 @@ class MainWindow(QMainWindow):
         self.drop_select_button.setObjectName("dropZone")
         self.drop_select_button.clicked.connect(self.select_clip)
         self.drop_select_button.setMinimumHeight(86)
+        self._last_media_dir: str = ""
 
         self.clip_path_label = QLabel("No clip selected")
         self.clip_path_label.setObjectName("clipPath")
@@ -621,7 +853,7 @@ class MainWindow(QMainWindow):
         self.jump_end_button.clicked.connect(self.jump_to_selection_end)
         for button in (self.jump_start_button, self.play_pause_button, self.jump_end_button):
             button.setFixedSize(34, 34)
-            button.setIconSize(button.size() * 0.55)
+            button.setIconSize(QSize(18, 18))
         selection_controls_layout.addWidget(self.jump_start_button)
         selection_controls_layout.addWidget(self.play_pause_button)
         selection_controls_layout.addWidget(self.jump_end_button)
@@ -720,29 +952,21 @@ class MainWindow(QMainWindow):
         time_format_hint.setObjectName("hintText")
         tc_layout.addWidget(time_format_hint, 1, 0, 1, 7)
 
-        in_slider_label = QLabel("In")
-        out_slider_label = QLabel("Out")
-        in_slider_label.setObjectName("timeLabel")
-        out_slider_label.setObjectName("timeLabel")
+        timeline_label = QLabel("Timeline")
+        timeline_label.setObjectName("timeLabel")
 
-        self.start_slider = QSlider(Qt.Orientation.Horizontal)
-        self.end_slider = QSlider(Qt.Orientation.Horizontal)
-        self.start_slider.setObjectName("pointSlider")
-        self.end_slider.setObjectName("pointSlider")
-        self.start_slider.setRange(0, 0)
-        self.end_slider.setRange(0, 0)
-        self.start_slider.setEnabled(False)
-        self.end_slider.setEnabled(False)
+        self.range_slider = RangeSlider()
+        self.range_slider.setObjectName("rangeSlider")
+        self.range_slider.setRange(0, 0)
+        self.range_slider.setEnabled(False)
 
-        self.start_slider.valueChanged.connect(self._on_start_slider_changed)
-        self.end_slider.valueChanged.connect(self._on_end_slider_changed)
+        self.range_slider.rangeChanged.connect(self._on_range_slider_changed)
+        self.range_slider.playheadMoved.connect(self._on_timeline_playhead_moved)
         self.start_tc_edit.editingFinished.connect(self._sync_sliders_from_timecodes)
         self.end_tc_edit.editingFinished.connect(self._sync_sliders_from_timecodes)
 
-        tc_layout.addWidget(in_slider_label, 2, 0)
-        tc_layout.addWidget(self.start_slider, 2, 1, 1, 6)
-        tc_layout.addWidget(out_slider_label, 3, 0)
-        tc_layout.addWidget(self.end_slider, 3, 1, 1, 6)
+        tc_layout.addWidget(timeline_label, 2, 0)
+        tc_layout.addWidget(self.range_slider, 2, 1, 2, 6)
 
         actions = QWidget()
         actions_layout = QHBoxLayout(actions)
@@ -787,7 +1011,7 @@ class MainWindow(QMainWindow):
         self.selection_video.fullScreenChanged.connect(lambda _is_fullscreen: self._refresh_fullscreen_button_icon())
         for button in (self.mute_button, self.fullscreen_button):
             button.setFixedSize(34, 34)
-            button.setIconSize(button.size() * 0.55)
+            button.setIconSize(QSize(18, 18))
         self._refresh_transport_icons()
         self._refresh_mute_button_icon()
         self._refresh_fullscreen_button_icon()
@@ -813,7 +1037,6 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(self.drop_select_button)
         layout.addWidget(clip_row)
-        layout.addWidget(self.clip_time_label)
         layout.addWidget(preview_row, 2)
         layout.addWidget(loading_row)
         layout.addWidget(time_panel)
@@ -1133,13 +1356,18 @@ class MainWindow(QMainWindow):
             self.detect_fps()
 
     def select_clip(self):
+        if not self._last_media_dir:
+            import os
+            self._last_media_dir = os.path.join(os.path.expanduser("~"), "Downloads")
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Select clip",
-            "",
+            self._last_media_dir,
             "Video Files (*.mp4 *.mov *.mxf *.mkv *.avi *.mpg *.mpeg *.mts *.m2ts *.wmv *.webm);;All Files (*.*)",
         )
         if path:
+            import os
+            self._last_media_dir = os.path.dirname(path)
             self.set_clip(path)
 
     def set_clip(self, path: str):
@@ -1164,6 +1392,8 @@ class MainWindow(QMainWindow):
             current_pos = -1
         if current_pos < start_ms or current_pos > self.selection_stop_ms:
             self.selection_player.setPosition(start_ms)
+        if self.clip_fps:
+            self.range_slider.setPlayheadValue(int(round(start_seconds * self.clip_fps)))
         self.selection_player.play()
         self.selection_stop_timer.start()
         self.append_log("Playing selected in/out preview.")
@@ -1175,6 +1405,9 @@ class MainWindow(QMainWindow):
     def _on_selection_playback_tick(self):
         if self.selection_stop_ms < 0:
             return
+        if self.clip_fps:
+            playhead_frame = int(round((self.selection_player.position() / 1000.0) * self.clip_fps))
+            self.range_slider.setPlayheadValue(playhead_frame)
         if self.selection_player.position() >= self.selection_stop_ms:
             self.selection_stop_timer.stop()
             self.selection_player.pause()
@@ -1229,6 +1462,8 @@ class MainWindow(QMainWindow):
         if self.selection_player.source().isEmpty():
             self.selection_player.setSource(QUrl.fromLocalFile(self.clip_path))
         self.selection_player.setPosition(int(start_seconds * 1000))
+        if self.clip_fps:
+            self.range_slider.setPlayheadValue(int(round(start_seconds * self.clip_fps)))
 
     def jump_to_selection_end(self):
         current = self._current_preview_seconds()
@@ -1238,6 +1473,8 @@ class MainWindow(QMainWindow):
         if self.selection_player.source().isEmpty():
             self.selection_player.setSource(QUrl.fromLocalFile(self.clip_path))
         self.selection_player.setPosition(int(end_seconds * 1000))
+        if self.clip_fps:
+            self.range_slider.setPlayheadValue(int(round(end_seconds * self.clip_fps)))
 
     def _on_volume_changed(self, value: int):
         self.selection_audio.setVolume(max(0.0, min(1.0, value / 100.0)))
@@ -1341,8 +1578,7 @@ class MainWindow(QMainWindow):
         self.mute_button.setEnabled(not is_loading)
         self.volume_slider.setEnabled(not is_loading)
         self.fullscreen_button.setEnabled(not is_loading)
-        self.start_slider.setEnabled((not is_loading) and self.start_slider.maximum() > 0)
-        self.end_slider.setEnabled((not is_loading) and self.end_slider.maximum() > 0)
+        self.range_slider.setEnabled((not is_loading) and self.range_slider.maximum() > 0)
         self.overwrite_button.setEnabled(not is_loading)
         self.save_as_button.setEnabled(not is_loading)
 
@@ -1353,12 +1589,12 @@ class MainWindow(QMainWindow):
         self._nudge_frame_bound(delta, is_start=False)
 
     def _nudge_frame_bound(self, delta: int, is_start: bool):
-        if not self.clip_fps or self.start_slider.maximum() < 0:
+        if not self.clip_fps or self.range_slider.maximum() < 0:
             return
 
-        max_frame = self.start_slider.maximum()
-        start_value = self.start_slider.value()
-        end_value = self.end_slider.value()
+        max_frame = self.range_slider.maximum()
+        start_value = self.range_slider.lowValue()
+        end_value = self.range_slider.highValue()
 
         if is_start:
             start_value = max(0, min(max_frame, start_value + delta))
@@ -1370,8 +1606,7 @@ class MainWindow(QMainWindow):
                 start_value = end_value
 
         self.syncing_slider_timecode = True
-        self.start_slider.setValue(start_value)
-        self.end_slider.setValue(end_value)
+        self.range_slider.setValues(start_value, end_value)
         self.start_tc_edit.setText(frames_to_timecode_text(start_value, self.clip_fps))
         self.end_tc_edit.setText(frames_to_timecode_text(end_value, self.clip_fps))
         self.syncing_slider_timecode = False
@@ -1501,24 +1736,25 @@ class MainWindow(QMainWindow):
 
     def _configure_sliders_from_metadata(self):
         if not self.clip_fps or not self.clip_duration_seconds:
-            self.start_slider.setRange(0, 0)
-            self.end_slider.setRange(0, 0)
-            self.start_slider.setEnabled(False)
-            self.end_slider.setEnabled(False)
+            self.range_slider.setFps(None)
+            self.range_slider.setRange(0, 0)
+            self.range_slider.setValues(0, 0)
+            self.range_slider.setPlayheadValue(0)
+            self.range_slider.setEnabled(False)
             return
 
         total_frames = max(1, math.floor(self.clip_duration_seconds * self.clip_fps + 1e-6))
         max_frame = total_frames - 1
 
         self.syncing_slider_timecode = True
-        self.start_slider.setRange(0, max_frame)
-        self.end_slider.setRange(0, max_frame)
-        self.start_slider.setValue(0)
-        self.end_slider.setValue(max_frame)
+        self.range_slider.setFps(self.clip_fps)
+        self.range_slider.setRange(0, max_frame)
+        self.range_slider.setValues(0, max_frame)
+        self.range_slider.setPlayheadValue(0)
+        self.range_slider.setTickStepFrames(self._timeline_tick_step_frames(max_frame))
         self.syncing_slider_timecode = False
 
-        self.start_slider.setEnabled(True)
-        self.end_slider.setEnabled(True)
+        self.range_slider.setEnabled(True)
 
     def _timecode_text_to_frame(self, value: str) -> int:
         if not self.clip_fps:
@@ -1527,37 +1763,29 @@ class MainWindow(QMainWindow):
         seconds = timecode_to_seconds(tc, self.clip_fps)
         return max(0, int(round(seconds * self.clip_fps)))
 
-    def _on_start_slider_changed(self, value: int):
+    def _on_range_slider_changed(self, low: int, high: int):
         if self.syncing_slider_timecode or not self.clip_fps:
             return
 
         self.syncing_slider_timecode = True
-        if value > self.end_slider.value():
-            self.end_slider.setValue(value)
-        self.start_tc_edit.setText(frames_to_timecode_text(value, self.clip_fps))
-        self.end_tc_edit.setText(frames_to_timecode_text(self.end_slider.value(), self.clip_fps))
+        self.start_tc_edit.setText(frames_to_timecode_text(low, self.clip_fps))
+        self.end_tc_edit.setText(frames_to_timecode_text(high, self.clip_fps))
         self.syncing_slider_timecode = False
         self._schedule_preview_refresh()
         self._update_duration_labels()
 
-    def _on_end_slider_changed(self, value: int):
-        if self.syncing_slider_timecode or not self.clip_fps:
+    def _on_timeline_playhead_moved(self, frame_value: int):
+        if not self.clip_path:
             return
-
-        self.syncing_slider_timecode = True
-        if value < self.start_slider.value():
-            self.start_slider.setValue(value)
-        self.start_tc_edit.setText(frames_to_timecode_text(self.start_slider.value(), self.clip_fps))
-        self.end_tc_edit.setText(frames_to_timecode_text(value, self.clip_fps))
-        self.syncing_slider_timecode = False
-        self._schedule_preview_refresh()
-        self._update_duration_labels()
+        if self.selection_player.source().isEmpty():
+            self.selection_player.setSource(QUrl.fromLocalFile(self.clip_path))
+        self.selection_player.setPosition(int((frame_value / max(0.001, self.clip_fps or 1.0)) * 1000))
 
     def _sync_sliders_from_timecodes(self):
-        if self.syncing_slider_timecode or not self.clip_fps or self.start_slider.maximum() <= 0:
+        if self.syncing_slider_timecode or not self.clip_fps or self.range_slider.maximum() <= 0:
             return
 
-        max_frame = self.start_slider.maximum()
+        max_frame = self.range_slider.maximum()
 
         try:
             start_frame = min(max_frame, self._timecode_text_to_frame(self.start_tc_edit.text()))
@@ -1569,13 +1797,25 @@ class MainWindow(QMainWindow):
             end_frame = start_frame
 
         self.syncing_slider_timecode = True
-        self.start_slider.setValue(start_frame)
-        self.end_slider.setValue(end_frame)
+        self.range_slider.setValues(start_frame, end_frame)
         self.start_tc_edit.setText(frames_to_timecode_text(start_frame, self.clip_fps))
         self.end_tc_edit.setText(frames_to_timecode_text(end_frame, self.clip_fps))
         self.syncing_slider_timecode = False
         self._schedule_preview_refresh()
         self._update_duration_labels()
+
+    def _timeline_tick_step_frames(self, max_frame: int) -> int:
+        if not self.clip_fps or max_frame <= 0:
+            return 0
+        total_seconds = max_frame / self.clip_fps
+        target_marks = 8
+        raw_step_seconds = max(1.0, total_seconds / target_marks)
+        magnitude = 10 ** math.floor(math.log10(raw_step_seconds))
+        for mult in (1, 2, 5, 10):
+            step = magnitude * mult
+            if step >= raw_step_seconds:
+                return max(1, int(round(step * self.clip_fps)))
+        return max(1, int(round(raw_step_seconds * self.clip_fps)))
 
     def _schedule_preview_refresh(self):
         if not self.clip_path or not self.clip_fps:
@@ -1701,8 +1941,10 @@ class MainWindow(QMainWindow):
         self.end_preview_source = QPixmap()
         self.end_preview.setPixmap(QPixmap())
         self.preview_aspect_ratio = 16 / 9
-        self.start_slider.setRange(0, 0)
-        self.end_slider.setRange(0, 0)
+        self.range_slider.setFps(None)
+        self.range_slider.setRange(0, 0)
+        self.range_slider.setValues(0, 0)
+        self.range_slider.setPlayheadValue(0)
         self._set_activity(False)
         self._update_duration_labels()
         self.append_log("Clip cleared.")
@@ -1713,8 +1955,8 @@ class MainWindow(QMainWindow):
             self.syncing_slider_timecode = True
             self.start_tc_edit.setText("00:00:00:00")
             self.end_tc_edit.setText(end_text)
-            self.start_slider.setValue(self.start_slider.minimum())
-            self.end_slider.setValue(self.end_slider.maximum())
+            self.range_slider.setValues(self.range_slider.minimum(), self.range_slider.maximum())
+            self.range_slider.setPlayheadValue(self.range_slider.minimum())
             self.syncing_slider_timecode = False
             self._update_duration_labels()
             self.append_log("Time fields reset to full clip range.")
@@ -1722,8 +1964,9 @@ class MainWindow(QMainWindow):
             self.syncing_slider_timecode = True
             self.start_tc_edit.setText("00:00:00:00")
             self.end_tc_edit.setText("00:00:00:00")
-            self.start_slider.setRange(0, 0)
-            self.end_slider.setRange(0, 0)
+            self.range_slider.setRange(0, 0)
+            self.range_slider.setValues(0, 0)
+            self.range_slider.setPlayheadValue(0)
             self.syncing_slider_timecode = False
             self._update_duration_labels()
             self.append_log("Time fields reset.")
