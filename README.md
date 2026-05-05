@@ -18,11 +18,14 @@ The distributed app runs on a new Windows 11 machine without installing Python/.
 
 How this is achieved:
 
-- Build produces a standalone executable package
+- Build produces a standalone executable
 - `ffmpeg.exe` and `ffprobe.exe` are bundled into the app
-- End users only extract and run the app folder (or zip)
+- End users only run the versioned executable
 
 ## Build Portable Package (Developer Machine)
+
+The app version lives in `version.py`. Build output appends that version, for example `ClipTrimmer-V1.1.exe`.
+The app logo is `assets/logo.png`, so it can be swapped without changing code.
 
 1. Put binaries in `ffmpeg/`:
   - `ffmpeg/ffmpeg.exe`
@@ -33,9 +36,8 @@ How this is achieved:
 .\build_portable.ps1
 ```
 
-3. Deliver either:
-  - `portable/ClipTrimmer/` folder
-  - `portable/ClipTrimmer-portable.zip`
+3. Deliver:
+  - `portable/ClipTrimmer-V1.1.exe`
 
 ## Runtime Notes
 

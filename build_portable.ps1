@@ -41,6 +41,27 @@ function Invoke-PipStep {
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $root
 
+$versionFile = Join-Path $root "version.py"
+if (-not (Test-Path $versionFile)) {
+    throw "Missing version.py. Cannot determine app version for build output."
+}
+
+$versionText = Get-Content -Raw -LiteralPath $versionFile
+if ($versionText -notmatch 'APP_NAME\s*=\s*["'']([^"'']+)["'']') {
+    throw "Could not find APP_NAME in version.py."
+}
+$appName = $Matches[1]
+
+if ($versionText -notmatch 'APP_VERSION\s*=\s*["'']([^"'']+)["'']') {
+    throw "Could not find APP_VERSION in version.py."
+}
+$appVersion = $Matches[1]
+$versionedAppName = "$appName-$appVersion"
+$logoFile = Join-Path $root "assets\logo.png"
+if (-not (Test-Path $logoFile)) {
+    throw "Missing assets\\logo.png. Cannot bundle app logo."
+}
+
 if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
     throw "Python was not found in PATH. Install Python on the build machine first."
 }
@@ -53,11 +74,18 @@ if (-not (Test-Path $safeBuildRoot)) {
     New-Item -ItemType Directory -Path $safeBuildRoot | Out-Null
 }
 
-if (-not (Test-Path (Join-Path $safeVenv "Scripts\python.exe"))) {
+$safeVenvPython = Join-Path $safeVenv "Scripts\python.exe"
+$safeVenvConfig = Join-Path $safeVenv "pyvenv.cfg"
+
+if ((Test-Path $safeVenvPython) -and -not (Test-Path $safeVenvConfig)) {
+    Remove-Item $safeVenv -Recurse -Force
+}
+
+if (-not (Test-Path $safeVenvPython)) {
     Invoke-Step "Creating safe-path build virtual environment" { python -m venv "$safeVenv" }
 }
 
-$python = Join-Path $safeVenv "Scripts\python.exe"
+$python = $safeVenvPython
 $wheelDir = Join-Path $root "vendor\wheels"
 
 Invoke-PipStep "Installing Python dependencies" {
@@ -86,6 +114,8 @@ Invoke-Step "Preparing safe-path staging project" {
 
     New-Item -ItemType Directory -Path $safeProject | Out-Null
     Copy-Item (Join-Path $root "main.py") (Join-Path $safeProject "main.py") -Force
+    Copy-Item $versionFile (Join-Path $safeProject "version.py") -Force
+    Copy-Item (Join-Path $root "assets") (Join-Path $safeProject "assets") -Recurse -Force
     Copy-Item (Join-Path $root "ffmpeg") (Join-Path $safeProject "ffmpeg") -Recurse -Force
 }
 
@@ -100,49 +130,28 @@ Invoke-Step "Building executable with PyInstaller" {
         --clean `
         --onefile `
         --windowed `
-        --name ClipTrimmer `
+        --name $versionedAppName `
         --add-binary "ffmpeg\\ffmpeg.exe;ffmpeg" `
         --add-binary "ffmpeg\\ffprobe.exe;ffmpeg" `
+        --add-data "assets\\logo.png;assets" `
         main.py
 
     Set-Location $root
 }
 
 $portableRoot = Join-Path $root "portable"
-$portableExe = Join-Path $portableRoot "ClipTrimmer.exe"
+$portableExe = Join-Path $portableRoot "$versionedAppName.exe"
 
 if (-not (Test-Path $portableRoot)) {
     New-Item -ItemType Directory -Path $portableRoot | Out-Null
 }
 
-if (Test-Path $portableExe) {
-    try {
-        Remove-Item $portableExe -Force
-    }
-    catch {
-        throw "Could not overwrite $portableExe. Close any running ClipTrimmer.exe and retry."
-    }
-}
-
-Copy-Item (Join-Path $safeProject "dist\ClipTrimmer.exe") $portableExe -Force
-
-$zipPath = Join-Path $portableRoot "ClipTrimmer-portable.zip"
-if (Test-Path $zipPath) {
-    try {
-        Remove-Item $zipPath -Force
-    }
-    catch {
-        Write-Warning "Could not overwrite $zipPath because it is locked. Close it and retry to refresh the zip."
-    }
-}
-
 try {
-    Compress-Archive -Path $portableExe -DestinationPath $zipPath -Force
+    Copy-Item (Join-Path $safeProject "dist\$versionedAppName.exe") $portableExe -Force
 }
 catch {
-    Write-Warning "Zip creation failed due to a file lock. The one-file executable is still valid: $portableExe"
+    throw "Could not overwrite $portableExe. Close any running ClipTrimmer.exe and retry."
 }
 
-Write-Host "Portable build ready:" -ForegroundColor Green
+Write-Host "Executable build ready:" -ForegroundColor Green
 Write-Host "  EXE:    $portableExe"
-Write-Host "  Zip:    $zipPath"

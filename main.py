@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QThread, Signal, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, QPoint, QThread, Signal, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QAction, QColor, QDragEnterEvent, QDropEvent, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
@@ -28,10 +28,13 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QSizePolicy,
     QSlider,
+    QStackedLayout,
     QStyle,
     QVBoxLayout,
     QWidget,
 )
+
+from version import APP_VERSION
 
 
 VIDEO_EXTENSIONS = {
@@ -86,6 +89,15 @@ def find_tool_binary(tool_name: str) -> str:
             return str(candidate)
 
     return tool_name
+
+
+def find_runtime_file(relative_path: str | Path) -> str:
+    relative = Path(relative_path)
+    for base in _runtime_dirs():
+        candidate = base / relative
+        if candidate.exists():
+            return str(candidate)
+    return str(Path(__file__).resolve().parent / relative)
 
 
 @dataclass
@@ -269,6 +281,46 @@ class PreviewWorker(QThread):
             self.done.emit(self.request_id, b"", b"", str(exc))
 
 
+class StillFrameWorker(QThread):
+    done = Signal(int, int, bytes, str)
+
+    def __init__(self, request_id: int, frame_value: int, ffmpeg_path: str, input_path: str, seconds: float):
+        super().__init__()
+        self.request_id = request_id
+        self.frame_value = frame_value
+        self.ffmpeg_path = ffmpeg_path
+        self.input_path = input_path
+        self.seconds = seconds
+
+    def run(self):
+        try:
+            cmd = [
+                self.ffmpeg_path,
+                "-v",
+                "error",
+                "-ss",
+                f"{self.seconds:.6f}",
+                "-i",
+                self.input_path,
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=640:-2",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "png",
+                "-",
+            ]
+            result = subprocess.run(cmd, capture_output=True, check=False, **subprocess_hidden_kwargs())
+            if result.returncode != 0:
+                self.done.emit(self.request_id, self.frame_value, b"", "")
+                return
+            self.done.emit(self.request_id, self.frame_value, result.stdout or b"", "")
+        except Exception as exc:
+            self.done.emit(self.request_id, self.frame_value, b"", str(exc))
+
+
 class RangeSlider(QWidget):
     rangeChanged = Signal(int, int)
     playheadMoved = Signal(int)
@@ -321,17 +373,34 @@ class RangeSlider(QWidget):
         changed = (clamped_low != self._low) or (clamped_high != self._high)
         self._low = clamped_low
         self._high = clamped_high
+        playhead_changed = self._clamp_playhead_to_selection()
         self.update()
         if changed:
             self.rangeChanged.emit(self._low, self._high)
+        if playhead_changed:
+            self.playheadMoved.emit(self._playhead)
 
     def setPlayheadValue(self, value: int):
-        clamped = max(self._minimum, min(self._maximum, int(value)))
+        clamped = self._bounded_playhead_value(value)
         if clamped != self._playhead:
             self._playhead = clamped
             self.update()
         else:
             self.update()
+
+    def _bounded_playhead_value(self, value: int) -> int:
+        lower = max(self._minimum, self._low)
+        upper = min(self._maximum, self._high)
+        if upper < lower:
+            upper = lower
+        return max(lower, min(upper, int(value)))
+
+    def _clamp_playhead_to_selection(self) -> bool:
+        clamped = self._bounded_playhead_value(self._playhead)
+        if clamped == self._playhead:
+            return False
+        self._playhead = clamped
+        return True
 
     def setTickStepFrames(self, frames: int):
         self._tick_step_frames = max(0, int(frames))
@@ -706,6 +775,15 @@ class MainWindow(QMainWindow):
         self.preview_timer.setSingleShot(True)
         self.preview_timer.setInterval(80)
         self.preview_timer.timeout.connect(self._request_preview_now)
+        self.selection_frame_worker = None
+        self.selection_frame_pending = False
+        self.selection_frame_request_id = 0
+        self.selection_frame_timer = QTimer(self)
+        self.selection_frame_timer.setSingleShot(True)
+        self.selection_frame_timer.setInterval(80)
+        self.selection_frame_timer.timeout.connect(self._request_selection_frame_now)
+        self.syncing_fullscreen_scrub = False
+        self.syncing_volume_controls = False
         self.selection_stop_ms = -1
         self.selection_stop_timer = QTimer(self)
         self.selection_stop_timer.setInterval(75)
@@ -713,7 +791,9 @@ class MainWindow(QMainWindow):
         self.syncing_slider_timecode = False
         self.start_preview_source = QPixmap()
         self.end_preview_source = QPixmap()
+        self.selection_still_source = QPixmap()
         self.preview_aspect_ratio = 16 / 9
+        self.selection_fullscreen_dialog = None
         self.overwrite_confirm_armed = False
         self.post_save_seconds_remaining = 0
         self.post_save_countdown_timer = QTimer(self)
@@ -730,11 +810,34 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(28, 28, 28, 20)
         layout.setSpacing(14)
 
+        drop_row = QWidget()
+        drop_row_layout = QHBoxLayout(drop_row)
+        drop_row_layout.setContentsMargins(0, 0, 0, 0)
+        drop_row_layout.setSpacing(14)
+
+        self.brand_logo_label = QLabel()
+        self.brand_logo_label.setObjectName("brandLogo")
+        self.brand_logo_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.brand_logo_label.setFixedSize(190, 86)
+        logo_pixmap = QPixmap(find_runtime_file(Path("assets") / "logo.png"))
+        if not logo_pixmap.isNull():
+            self.brand_logo_label.setPixmap(
+                logo_pixmap.scaled(
+                    QSize(170, 68),
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+        else:
+            self.brand_logo_label.hide()
+
         self.drop_select_button = QPushButton("Drop Media here or Click to select")
         self.drop_select_button.setObjectName("dropZone")
         self.drop_select_button.clicked.connect(self.select_clip)
         self.drop_select_button.setMinimumHeight(86)
         self._last_media_dir: str = ""
+        drop_row_layout.addWidget(self.brand_logo_label)
+        drop_row_layout.addWidget(self.drop_select_button, 1)
 
         self.clip_path_label = QLabel("No clip selected")
         self.clip_path_label.setObjectName("clipPath")
@@ -797,26 +900,31 @@ class MainWindow(QMainWindow):
         self.selection_preview_box = QWidget()
         self.selection_preview_box.setObjectName("previewBox")
         self.selection_preview_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        selection_preview_layout = QVBoxLayout(self.selection_preview_box)
-        selection_preview_layout.setContentsMargins(8, 8, 8, 8)
-        selection_preview_layout.setSpacing(6)
+        self.selection_preview_layout = QVBoxLayout(self.selection_preview_box)
+        self.selection_preview_layout.setContentsMargins(8, 8, 8, 8)
+        self.selection_preview_layout.setSpacing(4)
         selection_preview_title = QLabel("Selection Preview (Audio)")
         selection_preview_title.setObjectName("previewLabel")
 
-        selection_header = QWidget()
-        selection_header_layout = QHBoxLayout(selection_header)
+        self.selection_header = QWidget()
+        self.selection_header.setMaximumHeight(22)
+        selection_header_layout = QHBoxLayout(self.selection_header)
         selection_header_layout.setContentsMargins(0, 0, 0, 0)
-        selection_header_layout.setSpacing(8)
+        selection_header_layout.setSpacing(4)
 
         self.volume_slider = QSlider(Qt.Orientation.Horizontal)
         self.volume_slider.setObjectName("pointSlider")
         self.volume_slider.setRange(0, 100)
         self.volume_slider.setValue(85)
+        self.volume_slider.setFixedHeight(14)
         self.volume_slider.valueChanged.connect(self._on_volume_changed)
 
         self.mute_button = QPushButton("")
-        self.mute_button.setObjectName("iconBtn")
+        self.mute_button.setObjectName("flatIconBtn")
         self.mute_button.setToolTip("Mute")
+        self.mute_button.setFlat(True)
+        self.mute_button.setFixedSize(20, 20)
+        self.mute_button.setIconSize(QSize(13, 13))
         self.mute_button.clicked.connect(self.toggle_mute)
 
         self.fullscreen_button = QPushButton("Fullscreen")
@@ -835,10 +943,25 @@ class MainWindow(QMainWindow):
         self.selection_video.setMinimumSize(240, 135)
         self.selection_video.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
-        selection_controls = QWidget()
-        selection_controls_layout = QHBoxLayout(selection_controls)
-        selection_controls_layout.setContentsMargins(0, 0, 0, 0)
-        selection_controls_layout.setSpacing(8)
+        self.selection_still_preview = QLabel("No Preview")
+        self.selection_still_preview.setObjectName("previewImage")
+        self.selection_still_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.selection_still_preview.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self.selection_still_preview.setMinimumSize(240, 135)
+
+        self.selection_surface = QWidget()
+        self.selection_surface.setObjectName("selectionSurface")
+        self.selection_surface.setMinimumSize(240, 135)
+        self.selection_surface.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.selection_surface_stack = QStackedLayout(self.selection_surface)
+        self.selection_surface_stack.setContentsMargins(0, 0, 0, 0)
+        self.selection_surface_stack.addWidget(self.selection_still_preview)
+        self.selection_surface_stack.addWidget(self.selection_video)
+
+        self.selection_controls = QWidget()
+        self.selection_controls_layout = QHBoxLayout(self.selection_controls)
+        self.selection_controls_layout.setContentsMargins(0, 0, 0, 0)
+        self.selection_controls_layout.setSpacing(8)
         self.jump_start_button = QPushButton("")
         self.jump_start_button.setObjectName("iconBtn")
         self.jump_start_button.setToolTip("Go to start")
@@ -854,15 +977,83 @@ class MainWindow(QMainWindow):
         for button in (self.jump_start_button, self.play_pause_button, self.jump_end_button):
             button.setFixedSize(34, 34)
             button.setIconSize(QSize(18, 18))
-        selection_controls_layout.addWidget(self.jump_start_button)
-        selection_controls_layout.addWidget(self.play_pause_button)
-        selection_controls_layout.addWidget(self.jump_end_button)
-        selection_controls_layout.addStretch(1)
-        selection_controls_layout.addWidget(self.fullscreen_button)
+        self.selection_controls_layout.addWidget(self.jump_start_button)
+        self.selection_controls_layout.addWidget(self.play_pause_button)
+        self.selection_controls_layout.addWidget(self.jump_end_button)
+        self.selection_controls_layout.addStretch(1)
+        self.selection_controls_layout.addWidget(self.fullscreen_button)
 
-        selection_preview_layout.addWidget(selection_header)
-        selection_preview_layout.addWidget(self.selection_video, 1)
-        selection_preview_layout.addWidget(selection_controls)
+        self.fullscreen_controls = QWidget()
+        self.fullscreen_controls.setObjectName("fullscreenControls")
+        self.fullscreen_controls.hide()
+        fullscreen_controls_layout = QHBoxLayout(self.fullscreen_controls)
+        fullscreen_controls_layout.setContentsMargins(10, 8, 10, 8)
+        fullscreen_controls_layout.setSpacing(10)
+
+        self.fullscreen_jump_start_button = QPushButton("")
+        self.fullscreen_jump_start_button.setObjectName("fullscreenMediaBtn")
+        self.fullscreen_jump_start_button.setToolTip("Go to start")
+        self.fullscreen_jump_start_button.clicked.connect(self.jump_to_selection_start)
+
+        self.fullscreen_play_pause_button = QPushButton("")
+        self.fullscreen_play_pause_button.setObjectName("fullscreenMediaBtn")
+        self.fullscreen_play_pause_button.setToolTip("Play")
+        self.fullscreen_play_pause_button.clicked.connect(self.toggle_play_pause)
+
+        self.fullscreen_jump_end_button = QPushButton("")
+        self.fullscreen_jump_end_button.setObjectName("fullscreenMediaBtn")
+        self.fullscreen_jump_end_button.setToolTip("Go to end")
+        self.fullscreen_jump_end_button.clicked.connect(self.jump_to_selection_end)
+
+        self.fullscreen_scrub_slider = QSlider(Qt.Orientation.Horizontal)
+        self.fullscreen_scrub_slider.setObjectName("fullscreenScrubSlider")
+        self.fullscreen_scrub_slider.setRange(0, 0)
+        self.fullscreen_scrub_slider.valueChanged.connect(self._on_fullscreen_scrub_changed)
+
+        self.fullscreen_time_label = QLabel("--:--:--:--")
+        self.fullscreen_time_label.setObjectName("fullscreenTimeText")
+        self.fullscreen_time_label.setMinimumWidth(190)
+        self.fullscreen_time_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.fullscreen_mute_button = QPushButton("")
+        self.fullscreen_mute_button.setObjectName("fullscreenMediaBtn")
+        self.fullscreen_mute_button.setToolTip("Mute")
+        self.fullscreen_mute_button.clicked.connect(self.toggle_mute)
+
+        self.fullscreen_volume_slider = QSlider(Qt.Orientation.Horizontal)
+        self.fullscreen_volume_slider.setObjectName("fullscreenVolumeSlider")
+        self.fullscreen_volume_slider.setRange(0, 100)
+        self.fullscreen_volume_slider.setValue(self.volume_slider.value())
+        self.fullscreen_volume_slider.setFixedWidth(120)
+        self.fullscreen_volume_slider.valueChanged.connect(self._on_volume_changed)
+
+        self.fullscreen_exit_button = QPushButton("")
+        self.fullscreen_exit_button.setObjectName("fullscreenMediaBtn")
+        self.fullscreen_exit_button.setToolTip("Exit Fullscreen (Esc)")
+        self.fullscreen_exit_button.clicked.connect(self._exit_selection_fullscreen)
+
+        for button in (
+            self.fullscreen_jump_start_button,
+            self.fullscreen_play_pause_button,
+            self.fullscreen_jump_end_button,
+            self.fullscreen_mute_button,
+            self.fullscreen_exit_button,
+        ):
+            button.setFixedSize(40, 40)
+            button.setIconSize(QSize(22, 22))
+
+        fullscreen_controls_layout.addWidget(self.fullscreen_jump_start_button)
+        fullscreen_controls_layout.addWidget(self.fullscreen_play_pause_button)
+        fullscreen_controls_layout.addWidget(self.fullscreen_jump_end_button)
+        fullscreen_controls_layout.addWidget(self.fullscreen_scrub_slider, 1)
+        fullscreen_controls_layout.addWidget(self.fullscreen_time_label)
+        fullscreen_controls_layout.addWidget(self.fullscreen_mute_button)
+        fullscreen_controls_layout.addWidget(self.fullscreen_volume_slider)
+        fullscreen_controls_layout.addWidget(self.fullscreen_exit_button)
+
+        self.selection_preview_layout.addWidget(self.selection_header)
+        self.selection_preview_layout.addWidget(self.selection_surface, 1)
+        self.selection_preview_layout.addWidget(self.selection_controls)
 
         preview_row_layout.addWidget(self.start_preview_box, 1)
         preview_row_layout.addWidget(self.selection_preview_box, 1)
@@ -1001,6 +1192,39 @@ class MainWindow(QMainWindow):
 
         self.status_label = QLabel("Ready")
         self.status_label.setObjectName("statusText")
+        self.status_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.status_label.setMaximumWidth(360)
+
+        self.footer_notice_label = QLabel("Internal use only, not for distribution.\nSinclair Broadcast Group")
+        self.footer_notice_label.setObjectName("footerNoticeText")
+        self.footer_notice_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.maintainer_label = QLabel("Maintained by Brent S. | KGAN | bsancken@sbgtv.com")
+        self.maintainer_label.setObjectName("maintainerText")
+        self.maintainer_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        self.version_label = QLabel(APP_VERSION)
+        self.version_label.setObjectName("versionText")
+        self.version_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        footer_right = QWidget()
+        footer_right_layout = QHBoxLayout(footer_right)
+        footer_right_layout.setContentsMargins(0, 0, 0, 0)
+        footer_right_layout.setSpacing(8)
+        footer_right_layout.addWidget(self.maintainer_label)
+        footer_right_layout.addWidget(self.version_label)
+
+        bottom_bar = QWidget()
+        bottom_bar_layout = QGridLayout(bottom_bar)
+        bottom_bar_layout.setContentsMargins(0, 0, 0, 0)
+        bottom_bar_layout.setHorizontalSpacing(12)
+        bottom_bar_layout.setVerticalSpacing(0)
+        bottom_bar_layout.addWidget(self.status_label, 0, 0)
+        bottom_bar_layout.addWidget(self.footer_notice_label, 0, 1)
+        bottom_bar_layout.addWidget(footer_right, 0, 2)
+        bottom_bar_layout.setColumnStretch(0, 1)
+        bottom_bar_layout.setColumnStretch(1, 1)
+        bottom_bar_layout.setColumnStretch(2, 1)
 
         self.selection_audio = QAudioOutput(self)
         self.selection_audio.setVolume(0.85)
@@ -1008,10 +1232,9 @@ class MainWindow(QMainWindow):
         self.selection_player.setAudioOutput(self.selection_audio)
         self.selection_player.setVideoOutput(self.selection_video)
         self.selection_player.playbackStateChanged.connect(self._on_selection_playback_state_changed)
-        self.selection_video.fullScreenChanged.connect(lambda _is_fullscreen: self._refresh_fullscreen_button_icon())
-        for button in (self.mute_button, self.fullscreen_button):
-            button.setFixedSize(34, 34)
-            button.setIconSize(QSize(18, 18))
+        self.selection_player.positionChanged.connect(self._on_selection_position_changed)
+        self.fullscreen_button.setFixedSize(34, 34)
+        self.fullscreen_button.setIconSize(QSize(18, 18))
         self._refresh_transport_icons()
         self._refresh_mute_button_icon()
         self._refresh_fullscreen_button_icon()
@@ -1035,14 +1258,14 @@ class MainWindow(QMainWindow):
         success_overlay_layout.addWidget(self.success_overlay_subtext)
         success_overlay_layout.addStretch(1)
 
-        layout.addWidget(self.drop_select_button)
+        layout.addWidget(drop_row)
         layout.addWidget(clip_row)
         layout.addWidget(preview_row, 2)
         layout.addWidget(loading_row)
         layout.addWidget(time_panel)
         layout.addStretch(0)
         layout.addWidget(actions)
-        layout.addWidget(self.status_label)
+        layout.addWidget(bottom_bar)
 
         loading_row.hide()
         self.loading_row = loading_row
@@ -1051,14 +1274,17 @@ class MainWindow(QMainWindow):
         self.success_overlay.hide()
         self._position_success_overlay()
         self._update_duration_labels()
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
 
     def append_log(self, text: str):
         self.log_lines.append(text)
         if len(self.log_lines) > 500:
             self.log_lines = self.log_lines[-500:]
         single_line = text.replace("\n", " ")
-        if len(single_line) > 120:
-            single_line = single_line[:117] + "..."
+        if len(single_line) > 52:
+            single_line = single_line[:49] + "..."
         self.status_label.setText(single_line)
 
     def _apply_styles(self):
@@ -1099,6 +1325,18 @@ class MainWindow(QMainWindow):
             QMenu::item:selected {
                 background-color: #142C3F;
             }
+            QDialog#fullscreenPreviewDialog {
+                background-color: #050607;
+            }
+            QWidget#fullscreenControls {
+                background-color: #0b0f13;
+                border: 1px solid #284056;
+            }
+            QLabel#fullscreenTimeText {
+                color: #dce7f0;
+                font-size: 12px;
+                font-weight: 600;
+            }
             QPushButton#dropZone {
                 background-color: #142C3F;
                 color: #e8f3fb;
@@ -1109,6 +1347,9 @@ class MainWindow(QMainWindow):
             }
             QPushButton#dropZone:hover {
                 background-color: #1a3b55;
+            }
+            QLabel#brandLogo {
+                background-color: transparent;
             }
             QLabel#clipPath {
                 color: #a9b5bf;
@@ -1168,7 +1409,7 @@ class MainWindow(QMainWindow):
             }
             QSlider#pointSlider::groove:horizontal {
                 border: 1px solid #2f3f4d;
-                height: 6px;
+                height: 4px;
                 background: #121920;
             }
             QSlider#pointSlider::sub-page:horizontal {
@@ -1177,8 +1418,25 @@ class MainWindow(QMainWindow):
             QSlider#pointSlider::handle:horizontal {
                 background: #7DAED3;
                 border: 1px solid #32506a;
-                width: 14px;
-                margin: -6px 0;
+                width: 10px;
+                margin: -4px 0;
+            }
+            QSlider#fullscreenScrubSlider::groove:horizontal,
+            QSlider#fullscreenVolumeSlider::groove:horizontal {
+                border: 1px solid #2f3f4d;
+                height: 5px;
+                background: #121920;
+            }
+            QSlider#fullscreenScrubSlider::sub-page:horizontal,
+            QSlider#fullscreenVolumeSlider::sub-page:horizontal {
+                background: #7DAED3;
+            }
+            QSlider#fullscreenScrubSlider::handle:horizontal,
+            QSlider#fullscreenVolumeSlider::handle:horizontal {
+                background: #dcebf7;
+                border: 1px solid #32506a;
+                width: 12px;
+                margin: -5px 0;
             }
             QLabel#hintText {
                 color: #95a2ad;
@@ -1239,6 +1497,25 @@ class MainWindow(QMainWindow):
             QPushButton#iconBtn:hover {
                 background-color: #1a3b55;
             }
+            QPushButton#flatIconBtn {
+                background-color: transparent;
+                color: #e8f3fb;
+                border: none;
+                padding: 0px;
+            }
+            QPushButton#flatIconBtn:hover {
+                background-color: #142C3F;
+            }
+            QPushButton#fullscreenMediaBtn {
+                background-color: #111820;
+                color: #e8f3fb;
+                border: 1px solid #3f5f78;
+                padding: 0px;
+            }
+            QPushButton#fullscreenMediaBtn:hover {
+                border: 1px solid #7DAED3;
+                background-color: #172536;
+            }
             QLabel#nudgeHint {
                 color: #95a2ad;
                 font-size: 10px;
@@ -1251,6 +1528,19 @@ class MainWindow(QMainWindow):
             QLabel#statusText {
                 color: #9db1c1;
                 font-size: 12px;
+            }
+            QLabel#footerNoticeText {
+                color: #8ea6b8;
+                font-size: 10px;
+                font-weight: 600;
+            }
+            QLabel#maintainerText {
+                color: #667888;
+                font-size: 10px;
+            }
+            QLabel#versionText {
+                color: #667888;
+                font-size: 10px;
             }
             QWidget#successOverlay {
                 background-color: rgba(25, 120, 45, 180);
@@ -1272,6 +1562,45 @@ class MainWindow(QMainWindow):
         super().resizeEvent(event)
         self._position_success_overlay()
         self._refresh_preview_pixmaps()
+
+    def eventFilter(self, watched, event):
+        if event.type() != QEvent.Type.KeyPress:
+            return super().eventFilter(watched, event)
+
+        key = event.key()
+        if key == Qt.Key.Key_Escape and self.selection_fullscreen_dialog is not None:
+            self._exit_selection_fullscreen()
+            return True
+
+        if not self.isActiveWindow() and not (
+            self.selection_fullscreen_dialog is not None and self.selection_fullscreen_dialog.isActiveWindow()
+        ):
+            return super().eventFilter(watched, event)
+
+        focus_widget = QApplication.focusWidget()
+        if isinstance(focus_widget, QLineEdit):
+            return super().eventFilter(watched, event)
+
+        if key not in (Qt.Key.Key_Space, Qt.Key.Key_I, Qt.Key.Key_O):
+            return super().eventFilter(watched, event)
+
+        if event.modifiers() & (
+            Qt.KeyboardModifier.ControlModifier
+            | Qt.KeyboardModifier.AltModifier
+            | Qt.KeyboardModifier.MetaModifier
+        ):
+            return super().eventFilter(watched, event)
+
+        if event.isAutoRepeat():
+            return True
+
+        if key == Qt.Key.Key_Space:
+            self.toggle_play_pause()
+        elif key == Qt.Key.Key_I:
+            self.set_in_to_playhead()
+        else:
+            self.set_out_to_playhead()
+        return True
 
     def _position_success_overlay(self):
         if self.centralWidget() is None:
@@ -1371,11 +1700,125 @@ class MainWindow(QMainWindow):
             self.set_clip(path)
 
     def set_clip(self, path: str):
+        self.selection_frame_request_id += 1
+        self.selection_frame_timer.stop()
+        self.selection_frame_pending = False
+        self.selection_still_source = QPixmap()
         self.clip_path = path
         self.clip_path_label.setText(path)
+        self.selection_surface_stack.setCurrentWidget(self.selection_still_preview)
+        self.selection_still_preview.setText("No Preview")
+        self.selection_still_preview.setPixmap(QPixmap())
         self.selection_player.setSource(QUrl.fromLocalFile(path))
+        self.selection_player.setPosition(0)
         self.append_log(f"Clip selected: {path}")
         self.detect_fps()
+
+    def _frame_to_player_ms(self, frame_value: int) -> int:
+        if not self.clip_fps:
+            return 0
+        return int((frame_value / max(0.001, self.clip_fps)) * 1000)
+
+    def _sync_selection_player_to_frame(self, frame_value: int):
+        if not self.clip_path or not self.clip_fps:
+            return
+        if self.selection_player.source().isEmpty():
+            self.selection_player.setSource(QUrl.fromLocalFile(self.clip_path))
+        bounded_frame = max(self.range_slider.lowValue(), min(self.range_slider.highValue(), int(frame_value)))
+        self.range_slider.setPlayheadValue(bounded_frame)
+        target_ms = self._frame_to_player_ms(bounded_frame)
+        self.selection_player.setPosition(target_ms)
+        self._schedule_selection_frame_refresh()
+        self._refresh_fullscreen_scrub()
+
+    def _sync_selection_player_to_playhead(self):
+        self._sync_selection_player_to_frame(self.range_slider.playheadValue())
+
+    def _show_selection_video(self):
+        self.selection_surface_stack.setCurrentWidget(self.selection_video)
+
+    def _show_selection_still(self):
+        self.selection_surface_stack.setCurrentWidget(self.selection_still_preview)
+
+    def _schedule_selection_frame_refresh(self):
+        if not self.clip_path or not self.clip_fps:
+            return
+        if self.selection_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            return
+        self._show_selection_still()
+        self.selection_frame_timer.start()
+
+    def _request_selection_frame_now(self):
+        if not self.clip_path or not self.clip_fps:
+            return
+        if self.selection_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            return
+
+        if self.selection_frame_worker is not None and self.selection_frame_worker.isRunning():
+            self.selection_frame_pending = True
+            return
+
+        frame_value = self.range_slider.playheadValue()
+        seconds = frame_value / max(0.001, self.clip_fps)
+        self.selection_frame_request_id += 1
+        worker = StillFrameWorker(
+            request_id=self.selection_frame_request_id,
+            frame_value=frame_value,
+            ffmpeg_path=self.ffmpeg_path,
+            input_path=self.clip_path,
+            seconds=seconds,
+        )
+        worker.done.connect(self._on_selection_frame_ready)
+        self.selection_frame_worker = worker
+        worker.start()
+
+    def _on_selection_frame_ready(self, request_id: int, frame_value: int, frame_png: bytes, error_text: str):
+        if request_id != self.selection_frame_request_id:
+            if self.selection_frame_worker is self.sender():
+                self.selection_frame_worker = None
+            return
+
+        self.selection_frame_worker = None
+        if error_text:
+            self.append_log(f"Selection frame preview error: {error_text}")
+            return
+
+        self._apply_selection_frame_image(frame_png)
+
+        if self.selection_frame_pending:
+            self.selection_frame_pending = False
+            self._request_selection_frame_now()
+
+    def _apply_selection_frame_image(self, data: bytes):
+        if not data:
+            self.selection_still_source = QPixmap()
+            self.selection_still_preview.setText("No Preview")
+            self.selection_still_preview.setPixmap(QPixmap())
+            return
+
+        pix = QPixmap()
+        if not pix.loadFromData(data):
+            self.selection_still_source = QPixmap()
+            self.selection_still_preview.setText("No Preview")
+            self.selection_still_preview.setPixmap(QPixmap())
+            return
+
+        self.selection_still_source = pix
+        scaled = pix.scaled(
+            self.selection_still_preview.size(),
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        self.selection_still_preview.setText("")
+        self.selection_still_preview.setPixmap(scaled)
+
+    def _update_playhead_from_player_position(self):
+        if not self.clip_fps:
+            return
+        playhead_frame = int(round((self.selection_player.position() / 1000.0) * self.clip_fps))
+        bounded_frame = max(self.range_slider.lowValue(), min(self.range_slider.highValue(), playhead_frame))
+        self.range_slider.setPlayheadValue(bounded_frame)
+        self._refresh_fullscreen_scrub()
 
     def play_selection_preview(self):
         current = self._current_preview_seconds()
@@ -1383,34 +1826,37 @@ class MainWindow(QMainWindow):
             self.append_log("Selection preview unavailable. Select clip and valid time range first.")
             return
 
-        start_seconds, end_seconds = current
-        self.selection_stop_ms = int(end_seconds * 1000)
-        start_ms = int(start_seconds * 1000)
-        current_pos = self.selection_player.position()
+        start_frame = self.range_slider.lowValue()
+        end_frame = self.range_slider.highValue()
+        current_frame = self.range_slider.playheadValue()
+        if current_frame >= end_frame:
+            current_frame = start_frame
+        current_frame = max(start_frame, min(end_frame, current_frame))
+
+        self.selection_stop_ms = self._frame_to_player_ms(end_frame)
         if self.selection_player.source().isEmpty():
             self.selection_player.setSource(QUrl.fromLocalFile(self.clip_path))
-            current_pos = -1
-        if current_pos < start_ms or current_pos > self.selection_stop_ms:
-            self.selection_player.setPosition(start_ms)
-        if self.clip_fps:
-            self.range_slider.setPlayheadValue(int(round(start_seconds * self.clip_fps)))
+        self.selection_frame_timer.stop()
+        self._show_selection_video()
+        self.range_slider.setPlayheadValue(current_frame)
+        self.selection_player.setPosition(self._frame_to_player_ms(current_frame))
         self.selection_player.play()
         self.selection_stop_timer.start()
-        self.append_log("Playing selected in/out preview.")
+        self.append_log("Playing preview from playhead.")
 
     def stop_selection_preview(self):
         self.selection_stop_timer.stop()
         self.selection_player.pause()
+        self._schedule_selection_frame_refresh()
 
     def _on_selection_playback_tick(self):
         if self.selection_stop_ms < 0:
             return
-        if self.clip_fps:
-            playhead_frame = int(round((self.selection_player.position() / 1000.0) * self.clip_fps))
-            self.range_slider.setPlayheadValue(playhead_frame)
+        self._update_playhead_from_player_position()
         if self.selection_player.position() >= self.selection_stop_ms:
             self.selection_stop_timer.stop()
             self.selection_player.pause()
+            self._sync_selection_player_to_frame(self.range_slider.highValue())
 
     def _current_trim_duration_seconds(self) -> float | None:
         if not self.clip_fps:
@@ -1427,12 +1873,41 @@ class MainWindow(QMainWindow):
         trimmed_text = safe_duration_to_timecode_display(self._current_trim_duration_seconds(), self.clip_fps)
         self.original_duration_label.setText(f"Original Clip Time: {original_text}")
         self.trimmed_duration_label.setText(f"Trimmed Clip Time: {trimmed_text}")
+        self._refresh_fullscreen_scrub()
+
+    def _refresh_fullscreen_scrub(self):
+        if not hasattr(self, "fullscreen_scrub_slider"):
+            return
+
+        self.syncing_fullscreen_scrub = True
+        if self.clip_fps and self.range_slider.maximum() > 0:
+            low = self.range_slider.lowValue()
+            high = self.range_slider.highValue()
+            playhead = self.range_slider.playheadValue()
+            self.fullscreen_scrub_slider.setEnabled(high > low)
+            self.fullscreen_scrub_slider.setRange(low, high)
+            self.fullscreen_scrub_slider.setValue(playhead)
+            current_text = frames_to_timecode_text(playhead, self.clip_fps)
+            end_text = frames_to_timecode_text(high, self.clip_fps)
+            self.fullscreen_time_label.setText(f"{current_text} / {end_text}")
+        else:
+            self.fullscreen_scrub_slider.setEnabled(False)
+            self.fullscreen_scrub_slider.setRange(0, 0)
+            self.fullscreen_time_label.setText("--:--:--:--")
+        self.syncing_fullscreen_scrub = False
+
+    def _on_fullscreen_scrub_changed(self, value: int):
+        if self.syncing_fullscreen_scrub:
+            return
+        self._sync_selection_player_to_frame(value)
 
     def _on_selection_playback_state_changed(self, state):
         if state == QMediaPlayer.PlaybackState.PlayingState:
             self.play_pause_button.setToolTip("Pause")
+            self._show_selection_video()
         else:
             self.play_pause_button.setToolTip("Play")
+            self._schedule_selection_frame_refresh()
         self._refresh_transport_icons()
 
     def _refresh_transport_icons(self):
@@ -1443,10 +1918,23 @@ class MainWindow(QMainWindow):
 
         if self.selection_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
             icon = self._accent_icon(QStyle.StandardPixmap.SP_MediaPause)
+            fullscreen_play_icon = self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPause)
+            fullscreen_tooltip = "Pause"
         else:
             icon = self._accent_icon(QStyle.StandardPixmap.SP_MediaPlay)
+            fullscreen_play_icon = self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPlay)
+            fullscreen_tooltip = "Play"
         self.play_pause_button.setIcon(icon)
         self.play_pause_button.setText("")
+
+        if hasattr(self, "fullscreen_play_pause_button"):
+            self.fullscreen_jump_start_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaSkipBackward))
+            self.fullscreen_jump_start_button.setText("")
+            self.fullscreen_jump_end_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaSkipForward))
+            self.fullscreen_jump_end_button.setText("")
+            self.fullscreen_play_pause_button.setIcon(fullscreen_play_icon)
+            self.fullscreen_play_pause_button.setToolTip(fullscreen_tooltip)
+            self.fullscreen_play_pause_button.setText("")
 
     def toggle_play_pause(self):
         if self.selection_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
@@ -1458,25 +1946,26 @@ class MainWindow(QMainWindow):
         current = self._current_preview_seconds()
         if current is None or not self.clip_path:
             return
-        start_seconds, _ = current
-        if self.selection_player.source().isEmpty():
-            self.selection_player.setSource(QUrl.fromLocalFile(self.clip_path))
-        self.selection_player.setPosition(int(start_seconds * 1000))
-        if self.clip_fps:
-            self.range_slider.setPlayheadValue(int(round(start_seconds * self.clip_fps)))
+        self._sync_selection_player_to_frame(self.range_slider.lowValue())
 
     def jump_to_selection_end(self):
         current = self._current_preview_seconds()
         if current is None or not self.clip_path:
             return
-        _, end_seconds = current
-        if self.selection_player.source().isEmpty():
-            self.selection_player.setSource(QUrl.fromLocalFile(self.clip_path))
-        self.selection_player.setPosition(int(end_seconds * 1000))
-        if self.clip_fps:
-            self.range_slider.setPlayheadValue(int(round(end_seconds * self.clip_fps)))
+        self._sync_selection_player_to_frame(self.range_slider.highValue())
+
+    def _on_selection_position_changed(self, position_ms: int):
+        if self.selection_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self._update_playhead_from_player_position()
 
     def _on_volume_changed(self, value: int):
+        if not self.syncing_volume_controls:
+            self.syncing_volume_controls = True
+            for slider in (self.volume_slider, self.fullscreen_volume_slider):
+                if slider is not self.sender() and slider.value() != value:
+                    slider.setValue(value)
+            self.syncing_volume_controls = False
+
         self.selection_audio.setVolume(max(0.0, min(1.0, value / 100.0)))
         if value > 0 and self.selection_audio.isMuted():
             self.selection_audio.setMuted(False)
@@ -1490,26 +1979,92 @@ class MainWindow(QMainWindow):
     def _refresh_mute_button_icon(self):
         if self.selection_audio.isMuted():
             icon = self._accent_icon(QStyle.StandardPixmap.SP_MediaVolumeMuted)
+            fullscreen_icon = self.style().standardIcon(QStyle.StandardPixmap.SP_MediaVolumeMuted)
             self.mute_button.setToolTip("Unmute")
+            fullscreen_tooltip = "Unmute"
         else:
             icon = self._accent_icon(QStyle.StandardPixmap.SP_MediaVolume)
+            fullscreen_icon = self.style().standardIcon(QStyle.StandardPixmap.SP_MediaVolume)
             self.mute_button.setToolTip("Mute")
+            fullscreen_tooltip = "Mute"
         self.mute_button.setIcon(icon)
         self.mute_button.setText("")
+        if hasattr(self, "fullscreen_mute_button"):
+            self.fullscreen_mute_button.setIcon(fullscreen_icon)
+            self.fullscreen_mute_button.setToolTip(fullscreen_tooltip)
+            self.fullscreen_mute_button.setText("")
 
     def toggle_selection_fullscreen(self):
-        self.selection_video.setFullScreen(not self.selection_video.isFullScreen())
+        if self.selection_fullscreen_dialog is not None:
+            self._exit_selection_fullscreen()
+        else:
+            self._enter_selection_fullscreen()
+
+    def _enter_selection_fullscreen(self):
+        if self.selection_fullscreen_dialog is not None:
+            return
+
+        dialog = QDialog(self)
+        dialog.setObjectName("fullscreenPreviewDialog")
+        dialog.setWindowTitle("Selection Preview")
+        dialog.setModal(False)
+
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(8)
+
+        self.selection_preview_layout.removeWidget(self.selection_surface)
+        layout.addWidget(self.selection_surface, 1)
+        layout.addWidget(self.fullscreen_controls)
+        self.fullscreen_controls.show()
+
+        self.selection_fullscreen_dialog = dialog
+        dialog.finished.connect(self._restore_selection_preview_from_fullscreen)
+        dialog.showFullScreen()
         self._refresh_fullscreen_button_icon()
+        self._refresh_transport_icons()
+        self._refresh_mute_button_icon()
+        self._refresh_fullscreen_scrub()
+        self._refresh_preview_pixmaps()
+
+    def _exit_selection_fullscreen(self):
+        if self.selection_fullscreen_dialog is None:
+            return
+        self.selection_fullscreen_dialog.close()
+
+    def _restore_selection_preview_from_fullscreen(self):
+        dialog = self.selection_fullscreen_dialog
+        if dialog is None:
+            return
+
+        dialog_layout = dialog.layout()
+        if dialog_layout is not None:
+            dialog_layout.removeWidget(self.selection_surface)
+            dialog_layout.removeWidget(self.fullscreen_controls)
+
+        self.selection_preview_layout.insertWidget(1, self.selection_surface, 1)
+        self.fullscreen_controls.hide()
+        self.fullscreen_controls.setParent(self)
+        self.selection_fullscreen_dialog = None
+        self._refresh_fullscreen_button_icon()
+        self._refresh_transport_icons()
+        self._refresh_mute_button_icon()
+        self._refresh_fullscreen_scrub()
+        self._refresh_preview_pixmaps()
+        dialog.deleteLater()
 
     def _refresh_fullscreen_button_icon(self):
-        if self.selection_video.isFullScreen():
+        if self.selection_fullscreen_dialog is not None:
             icon = self._fullscreen_icon(is_exit=True)
-            self.fullscreen_button.setToolTip("Exit Fullscreen")
+            self.fullscreen_button.setToolTip("Exit Fullscreen (Esc)")
         else:
             icon = self._fullscreen_icon(is_exit=False)
             self.fullscreen_button.setToolTip("Fullscreen")
         self.fullscreen_button.setIcon(icon)
         self.fullscreen_button.setText("")
+        if hasattr(self, "fullscreen_exit_button"):
+            self.fullscreen_exit_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_TitleBarNormalButton))
+            self.fullscreen_exit_button.setText("")
 
     def _fullscreen_icon(self, is_exit: bool) -> QIcon:
         pix = QPixmap(20, 20)
@@ -1588,6 +2143,37 @@ class MainWindow(QMainWindow):
     def _nudge_end_frame(self, delta: int):
         self._nudge_frame_bound(delta, is_start=False)
 
+    def set_in_to_playhead(self):
+        self._set_range_bound_to_playhead(is_start=True)
+
+    def set_out_to_playhead(self):
+        self._set_range_bound_to_playhead(is_start=False)
+
+    def _set_range_bound_to_playhead(self, is_start: bool):
+        if not self.clip_fps or self.range_slider.maximum() <= 0:
+            return
+
+        playhead_frame = self.range_slider.playheadValue()
+        start_value = self.range_slider.lowValue()
+        end_value = self.range_slider.highValue()
+
+        if is_start:
+            start_value = min(playhead_frame, end_value)
+        else:
+            end_value = max(playhead_frame, start_value)
+
+        self.syncing_slider_timecode = True
+        self.range_slider.setValues(start_value, end_value)
+        self.start_tc_edit.setText(frames_to_timecode_text(start_value, self.clip_fps))
+        self.end_tc_edit.setText(frames_to_timecode_text(end_value, self.clip_fps))
+        self.syncing_slider_timecode = False
+        self._schedule_preview_refresh()
+        self._update_duration_labels()
+        if self.selection_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.selection_stop_ms = self._frame_to_player_ms(self.range_slider.highValue())
+        self._sync_selection_player_to_playhead()
+        self.append_log(f"Set {'IN' if is_start else 'OUT'} point to playhead.")
+
     def _nudge_frame_bound(self, delta: int, is_start: bool):
         if not self.clip_fps or self.range_slider.maximum() < 0:
             return
@@ -1612,6 +2198,8 @@ class MainWindow(QMainWindow):
         self.syncing_slider_timecode = False
         self._schedule_preview_refresh()
         self._update_duration_labels()
+        if self.selection_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.selection_stop_ms = self._frame_to_player_ms(self.range_slider.highValue())
 
     def _arm_overwrite_confirmation(self):
         self.overwrite_confirm_armed = True
@@ -1755,6 +2343,7 @@ class MainWindow(QMainWindow):
         self.syncing_slider_timecode = False
 
         self.range_slider.setEnabled(True)
+        self._sync_selection_player_to_playhead()
 
     def _timecode_text_to_frame(self, value: str) -> int:
         if not self.clip_fps:
@@ -1773,13 +2362,11 @@ class MainWindow(QMainWindow):
         self.syncing_slider_timecode = False
         self._schedule_preview_refresh()
         self._update_duration_labels()
+        if self.selection_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.selection_stop_ms = self._frame_to_player_ms(high)
 
     def _on_timeline_playhead_moved(self, frame_value: int):
-        if not self.clip_path:
-            return
-        if self.selection_player.source().isEmpty():
-            self.selection_player.setSource(QUrl.fromLocalFile(self.clip_path))
-        self.selection_player.setPosition(int((frame_value / max(0.001, self.clip_fps or 1.0)) * 1000))
+        self._sync_selection_player_to_frame(frame_value)
 
     def _sync_sliders_from_timecodes(self):
         if self.syncing_slider_timecode or not self.clip_fps or self.range_slider.maximum() <= 0:
@@ -1803,6 +2390,8 @@ class MainWindow(QMainWindow):
         self.syncing_slider_timecode = False
         self._schedule_preview_refresh()
         self._update_duration_labels()
+        if self.selection_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.selection_stop_ms = self._frame_to_player_ms(self.range_slider.highValue())
 
     def _timeline_tick_step_frames(self, max_frame: int) -> int:
         if not self.clip_fps or max_frame <= 0:
@@ -1888,6 +2477,7 @@ class MainWindow(QMainWindow):
     def _refresh_preview_pixmaps(self):
         self._rescale_preview_label(self.start_preview, self.start_preview_source)
         self._rescale_preview_label(self.end_preview, self.end_preview_source)
+        self._rescale_preview_label(self.selection_still_preview, self.selection_still_source)
 
     def _rescale_preview_label(self, label: QLabel, source_pixmap: QPixmap):
         if source_pixmap.isNull() or label.width() <= 0 or label.height() <= 0:
@@ -1919,9 +2509,14 @@ class MainWindow(QMainWindow):
         if self.post_save_countdown_timer.isActive():
             self.post_save_countdown_timer.stop()
             self._hide_success_overlay()
+        self.selection_frame_request_id += 1
+        self.selection_frame_timer.stop()
+        self.selection_frame_pending = False
         self.stop_selection_preview()
-        if self.selection_video.isFullScreen():
-            self.selection_video.setFullScreen(False)
+        self.selection_frame_request_id += 1
+        self.selection_frame_timer.stop()
+        self.selection_frame_pending = False
+        self._exit_selection_fullscreen()
         self.selection_player.setSource(QUrl())
         self.selection_stop_ms = -1
         self.play_pause_button.setToolTip("Play")
@@ -1940,6 +2535,10 @@ class MainWindow(QMainWindow):
         self.end_preview.setText("No Preview")
         self.end_preview_source = QPixmap()
         self.end_preview.setPixmap(QPixmap())
+        self.selection_still_preview.setText("No Preview")
+        self.selection_still_source = QPixmap()
+        self.selection_still_preview.setPixmap(QPixmap())
+        self._show_selection_still()
         self.preview_aspect_ratio = 16 / 9
         self.range_slider.setFps(None)
         self.range_slider.setRange(0, 0)
@@ -1958,6 +2557,7 @@ class MainWindow(QMainWindow):
             self.range_slider.setValues(self.range_slider.minimum(), self.range_slider.maximum())
             self.range_slider.setPlayheadValue(self.range_slider.minimum())
             self.syncing_slider_timecode = False
+            self._sync_selection_player_to_playhead()
             self._update_duration_labels()
             self.append_log("Time fields reset to full clip range.")
         else:
