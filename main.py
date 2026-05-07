@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QSlider,
     QStackedLayout,
     QStyle,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -919,18 +920,18 @@ class MainWindow(QMainWindow):
         self.volume_slider.setFixedHeight(14)
         self.volume_slider.valueChanged.connect(self._on_volume_changed)
 
-        self.mute_button = QPushButton("")
-        self.mute_button.setObjectName("flatIconBtn")
+        self.mute_button = QToolButton()
         self.mute_button.setToolTip("Mute")
-        self.mute_button.setFlat(True)
-        self.mute_button.setFixedSize(20, 20)
-        self.mute_button.setIconSize(QSize(13, 13))
+        self.mute_button.setAutoRaise(False)
+        self.mute_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self.mute_button.setFixedSize(26, 20)
+        self.mute_button.setIconSize(QSize(15, 15))
         self.mute_button.clicked.connect(self.toggle_mute)
 
-        self.fullscreen_button = QPushButton("Fullscreen")
-        self.fullscreen_button.setObjectName("iconBtn")
-        self.fullscreen_button.setText("")
+        self.fullscreen_button = QToolButton()
         self.fullscreen_button.setToolTip("Fullscreen")
+        self.fullscreen_button.setAutoRaise(False)
+        self.fullscreen_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self.fullscreen_button.clicked.connect(self.toggle_selection_fullscreen)
 
         selection_header_layout.addWidget(selection_preview_title)
@@ -962,17 +963,20 @@ class MainWindow(QMainWindow):
         self.selection_controls_layout = QHBoxLayout(self.selection_controls)
         self.selection_controls_layout.setContentsMargins(0, 0, 0, 0)
         self.selection_controls_layout.setSpacing(8)
-        self.jump_start_button = QPushButton("")
-        self.jump_start_button.setObjectName("iconBtn")
+        self.jump_start_button = QToolButton()
         self.jump_start_button.setToolTip("Go to start")
+        self.jump_start_button.setAutoRaise(False)
+        self.jump_start_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self.jump_start_button.clicked.connect(self.jump_to_selection_start)
-        self.play_pause_button = QPushButton("")
-        self.play_pause_button.setObjectName("iconBtn")
+        self.play_pause_button = QToolButton()
         self.play_pause_button.setToolTip("Play")
+        self.play_pause_button.setAutoRaise(False)
+        self.play_pause_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self.play_pause_button.clicked.connect(self.toggle_play_pause)
-        self.jump_end_button = QPushButton("")
-        self.jump_end_button.setObjectName("iconBtn")
+        self.jump_end_button = QToolButton()
         self.jump_end_button.setToolTip("Go to end")
+        self.jump_end_button.setAutoRaise(False)
+        self.jump_end_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self.jump_end_button.clicked.connect(self.jump_to_selection_end)
         for button in (self.jump_start_button, self.play_pause_button, self.jump_end_button):
             button.setFixedSize(34, 34)
@@ -990,19 +994,22 @@ class MainWindow(QMainWindow):
         fullscreen_controls_layout.setContentsMargins(10, 8, 10, 8)
         fullscreen_controls_layout.setSpacing(10)
 
-        self.fullscreen_jump_start_button = QPushButton("")
-        self.fullscreen_jump_start_button.setObjectName("fullscreenMediaBtn")
+        self.fullscreen_jump_start_button = QToolButton()
         self.fullscreen_jump_start_button.setToolTip("Go to start")
+        self.fullscreen_jump_start_button.setAutoRaise(False)
+        self.fullscreen_jump_start_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self.fullscreen_jump_start_button.clicked.connect(self.jump_to_selection_start)
 
-        self.fullscreen_play_pause_button = QPushButton("")
-        self.fullscreen_play_pause_button.setObjectName("fullscreenMediaBtn")
+        self.fullscreen_play_pause_button = QToolButton()
         self.fullscreen_play_pause_button.setToolTip("Play")
+        self.fullscreen_play_pause_button.setAutoRaise(False)
+        self.fullscreen_play_pause_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self.fullscreen_play_pause_button.clicked.connect(self.toggle_play_pause)
 
-        self.fullscreen_jump_end_button = QPushButton("")
-        self.fullscreen_jump_end_button.setObjectName("fullscreenMediaBtn")
+        self.fullscreen_jump_end_button = QToolButton()
         self.fullscreen_jump_end_button.setToolTip("Go to end")
+        self.fullscreen_jump_end_button.setAutoRaise(False)
+        self.fullscreen_jump_end_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self.fullscreen_jump_end_button.clicked.connect(self.jump_to_selection_end)
 
         self.fullscreen_scrub_slider = QSlider(Qt.Orientation.Horizontal)
@@ -1015,9 +1022,10 @@ class MainWindow(QMainWindow):
         self.fullscreen_time_label.setMinimumWidth(190)
         self.fullscreen_time_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        self.fullscreen_mute_button = QPushButton("")
-        self.fullscreen_mute_button.setObjectName("fullscreenMediaBtn")
+        self.fullscreen_mute_button = QToolButton()
         self.fullscreen_mute_button.setToolTip("Mute")
+        self.fullscreen_mute_button.setAutoRaise(False)
+        self.fullscreen_mute_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self.fullscreen_mute_button.clicked.connect(self.toggle_mute)
 
         self.fullscreen_volume_slider = QSlider(Qt.Orientation.Horizontal)
@@ -1027,9 +1035,10 @@ class MainWindow(QMainWindow):
         self.fullscreen_volume_slider.setFixedWidth(120)
         self.fullscreen_volume_slider.valueChanged.connect(self._on_volume_changed)
 
-        self.fullscreen_exit_button = QPushButton("")
-        self.fullscreen_exit_button.setObjectName("fullscreenMediaBtn")
+        self.fullscreen_exit_button = QToolButton()
         self.fullscreen_exit_button.setToolTip("Exit Fullscreen (Esc)")
+        self.fullscreen_exit_button.setAutoRaise(False)
+        self.fullscreen_exit_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self.fullscreen_exit_button.clicked.connect(self._exit_selection_fullscreen)
 
         for button in (
@@ -1175,7 +1184,7 @@ class MainWindow(QMainWindow):
         duration_summary_layout.addWidget(self.original_duration_label)
         duration_summary_layout.addWidget(self.trimmed_duration_label)
 
-        self.overwrite_button = QPushButton("Overwrite (Save)")
+        self.overwrite_button = QPushButton("Overwrite original\n(Save As)")
         self.overwrite_button.clicked.connect(self.overwrite_save)
         self.overwrite_button.setObjectName("overwriteBtn")
         self.overwrite_button.setMinimumSize(180, 92)
@@ -1487,34 +1496,6 @@ class MainWindow(QMainWindow):
             }
             QPushButton#frameNudgeBtn:hover {
                 border: 1px solid #7DAED3;
-            }
-            QPushButton#iconBtn {
-                background-color: #142C3F;
-                color: #e8f3fb;
-                border: 1px solid #7DAED3;
-                padding: 4px;
-            }
-            QPushButton#iconBtn:hover {
-                background-color: #1a3b55;
-            }
-            QPushButton#flatIconBtn {
-                background-color: transparent;
-                color: #e8f3fb;
-                border: none;
-                padding: 0px;
-            }
-            QPushButton#flatIconBtn:hover {
-                background-color: #142C3F;
-            }
-            QPushButton#fullscreenMediaBtn {
-                background-color: #111820;
-                color: #e8f3fb;
-                border: 1px solid #3f5f78;
-                padding: 0px;
-            }
-            QPushButton#fullscreenMediaBtn:hover {
-                border: 1px solid #7DAED3;
-                background-color: #172536;
             }
             QLabel#nudgeHint {
                 color: #95a2ad;
@@ -1911,30 +1892,25 @@ class MainWindow(QMainWindow):
         self._refresh_transport_icons()
 
     def _refresh_transport_icons(self):
-        self.jump_start_button.setIcon(self._accent_icon(QStyle.StandardPixmap.SP_MediaSkipBackward))
-        self.jump_start_button.setText("")
-        self.jump_end_button.setIcon(self._accent_icon(QStyle.StandardPixmap.SP_MediaSkipForward))
-        self.jump_end_button.setText("")
+        skip_backward_icon = self._tinted_standard_icon(QStyle.StandardPixmap.SP_MediaSkipBackward)
+        skip_forward_icon = self._tinted_standard_icon(QStyle.StandardPixmap.SP_MediaSkipForward)
+        self.jump_start_button.setIcon(skip_backward_icon)
+        self.jump_end_button.setIcon(skip_forward_icon)
 
         if self.selection_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
-            icon = self._accent_icon(QStyle.StandardPixmap.SP_MediaPause)
-            fullscreen_play_icon = self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPause)
-            fullscreen_tooltip = "Pause"
+            play_icon = self._tinted_standard_icon(QStyle.StandardPixmap.SP_MediaPause)
+            play_tooltip = "Pause"
         else:
-            icon = self._accent_icon(QStyle.StandardPixmap.SP_MediaPlay)
-            fullscreen_play_icon = self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPlay)
-            fullscreen_tooltip = "Play"
-        self.play_pause_button.setIcon(icon)
-        self.play_pause_button.setText("")
+            play_icon = self._tinted_standard_icon(QStyle.StandardPixmap.SP_MediaPlay)
+            play_tooltip = "Play"
+        self.play_pause_button.setIcon(play_icon)
+        self.play_pause_button.setToolTip(play_tooltip)
 
         if hasattr(self, "fullscreen_play_pause_button"):
-            self.fullscreen_jump_start_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaSkipBackward))
-            self.fullscreen_jump_start_button.setText("")
-            self.fullscreen_jump_end_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaSkipForward))
-            self.fullscreen_jump_end_button.setText("")
-            self.fullscreen_play_pause_button.setIcon(fullscreen_play_icon)
-            self.fullscreen_play_pause_button.setToolTip(fullscreen_tooltip)
-            self.fullscreen_play_pause_button.setText("")
+            self.fullscreen_jump_start_button.setIcon(skip_backward_icon)
+            self.fullscreen_jump_end_button.setIcon(skip_forward_icon)
+            self.fullscreen_play_pause_button.setIcon(play_icon)
+            self.fullscreen_play_pause_button.setToolTip(play_tooltip)
 
     def toggle_play_pause(self):
         if self.selection_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
@@ -1978,21 +1954,16 @@ class MainWindow(QMainWindow):
 
     def _refresh_mute_button_icon(self):
         if self.selection_audio.isMuted():
-            icon = self._accent_icon(QStyle.StandardPixmap.SP_MediaVolumeMuted)
-            fullscreen_icon = self.style().standardIcon(QStyle.StandardPixmap.SP_MediaVolumeMuted)
-            self.mute_button.setToolTip("Unmute")
-            fullscreen_tooltip = "Unmute"
+            icon = self._tinted_standard_icon(QStyle.StandardPixmap.SP_MediaVolumeMuted)
+            mute_tooltip = "Unmute"
         else:
-            icon = self._accent_icon(QStyle.StandardPixmap.SP_MediaVolume)
-            fullscreen_icon = self.style().standardIcon(QStyle.StandardPixmap.SP_MediaVolume)
-            self.mute_button.setToolTip("Mute")
-            fullscreen_tooltip = "Mute"
+            icon = self._tinted_standard_icon(QStyle.StandardPixmap.SP_MediaVolume)
+            mute_tooltip = "Mute"
+        self.mute_button.setToolTip(mute_tooltip)
         self.mute_button.setIcon(icon)
-        self.mute_button.setText("")
         if hasattr(self, "fullscreen_mute_button"):
-            self.fullscreen_mute_button.setIcon(fullscreen_icon)
-            self.fullscreen_mute_button.setToolTip(fullscreen_tooltip)
-            self.fullscreen_mute_button.setText("")
+            self.fullscreen_mute_button.setIcon(icon)
+            self.fullscreen_mute_button.setToolTip(mute_tooltip)
 
     def toggle_selection_fullscreen(self):
         if self.selection_fullscreen_dialog is not None:
@@ -2004,7 +1975,12 @@ class MainWindow(QMainWindow):
         if self.selection_fullscreen_dialog is not None:
             return
 
-        dialog = QDialog(self)
+        dialog = QDialog(
+            None,
+            Qt.WindowType.Window
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint,
+        )
         dialog.setObjectName("fullscreenPreviewDialog")
         dialog.setWindowTitle("Selection Preview")
         dialog.setModal(False)
@@ -2061,45 +2037,12 @@ class MainWindow(QMainWindow):
             icon = self._fullscreen_icon(is_exit=False)
             self.fullscreen_button.setToolTip("Fullscreen")
         self.fullscreen_button.setIcon(icon)
-        self.fullscreen_button.setText("")
         if hasattr(self, "fullscreen_exit_button"):
-            self.fullscreen_exit_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_TitleBarNormalButton))
-            self.fullscreen_exit_button.setText("")
+            self.fullscreen_exit_button.setIcon(self._fullscreen_icon(is_exit=True))
 
-    def _fullscreen_icon(self, is_exit: bool) -> QIcon:
-        pix = QPixmap(20, 20)
-        pix.fill(Qt.GlobalColor.transparent)
-
-        painter = QPainter(pix)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-        pen = QPen(QColor("#7DAED3"))
-        pen.setWidth(2)
-        painter.setPen(pen)
-
-        if is_exit:
-            # Restore icon: overlapping rectangles.
-            painter.drawRect(5, 7, 8, 8)
-            painter.drawRect(7, 5, 8, 8)
-        else:
-            # Fullscreen icon: four outward corner brackets.
-            painter.drawLine(4, 8, 4, 4)
-            painter.drawLine(4, 4, 8, 4)
-
-            painter.drawLine(12, 4, 16, 4)
-            painter.drawLine(16, 4, 16, 8)
-
-            painter.drawLine(4, 12, 4, 16)
-            painter.drawLine(4, 16, 8, 16)
-
-            painter.drawLine(16, 12, 16, 16)
-            painter.drawLine(12, 16, 16, 16)
-
-        painter.end()
-        return QIcon(pix)
-
-    def _accent_icon(self, standard_pixmap: QStyle.StandardPixmap) -> QIcon:
+    def _tinted_standard_icon(self, standard_pixmap: QStyle.StandardPixmap, size: int = 22) -> QIcon:
         base_icon = self.style().standardIcon(standard_pixmap)
-        source = base_icon.pixmap(20, 20)
+        source = base_icon.pixmap(size, size)
         if source.isNull():
             return base_icon
 
@@ -2112,6 +2055,38 @@ class MainWindow(QMainWindow):
         painter.fillRect(tinted.rect(), QColor("#7DAED3"))
         painter.end()
         return QIcon(tinted)
+
+    def _fullscreen_icon(self, is_exit: bool) -> QIcon:
+        pix = QPixmap(24, 24)
+        pix.fill(Qt.GlobalColor.transparent)
+
+        painter = QPainter(pix)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        pen = QPen(QColor("#7DAED3"))
+        pen.setWidth(2)
+        painter.setPen(pen)
+
+        if is_exit:
+            painter.drawLine(5, 9, 9, 9)
+            painter.drawLine(9, 9, 9, 5)
+            painter.drawLine(15, 5, 15, 9)
+            painter.drawLine(15, 9, 19, 9)
+            painter.drawLine(5, 15, 9, 15)
+            painter.drawLine(9, 15, 9, 19)
+            painter.drawLine(15, 19, 15, 15)
+            painter.drawLine(15, 15, 19, 15)
+        else:
+            painter.drawLine(5, 10, 5, 5)
+            painter.drawLine(5, 5, 10, 5)
+            painter.drawLine(14, 5, 19, 5)
+            painter.drawLine(19, 5, 19, 10)
+            painter.drawLine(5, 14, 5, 19)
+            painter.drawLine(5, 19, 10, 19)
+            painter.drawLine(14, 19, 19, 19)
+            painter.drawLine(19, 14, 19, 19)
+
+        painter.end()
+        return QIcon(pix)
 
     def _set_activity(self, is_loading: bool, message: str = ""):
         self.loading_row.setVisible(is_loading)
@@ -2214,7 +2189,7 @@ class MainWindow(QMainWindow):
             return
         self.overwrite_confirm_armed = False
         self.overwrite_button.setProperty("confirm", "false")
-        self.overwrite_button.setText("Overwrite (Save)")
+        self.overwrite_button.setText("Overwrite original\n(Save As)")
         self.overwrite_button.style().unpolish(self.overwrite_button)
         self.overwrite_button.style().polish(self.overwrite_button)
 
